@@ -1,0 +1,163 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="test_mission_pool">
+    <gravity>0 0 0</gravity>
+    <physics name="default_physics" type="dart">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>1000</real_time_update_rate>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <scene>
+      <ambient>0.45 0.58 0.68 1</ambient>
+      <background>0.06 0.18 0.28 1</background>
+      <shadows>true</shadows>
+    </scene>
+    <light name="sun" type="directional">
+      <pose>0 0 12 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <direction>-0.3 0.2 -1</direction>
+      <diffuse>0.85 0.85 0.82 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+    </light>
+
+    <model name="pool_floor">
+      <static>true</static>
+      <pose>0 0 -2.05 0 0 0</pose>
+      <link name="floor">
+        <collision name="collision">
+          <geometry><box><size>16 16 0.1</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>16 16 0.1</size></box></geometry>
+          <material>
+            <ambient>0.08 0.32 0.42 1</ambient>
+            <diffuse>0.08 0.32 0.42 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="pool_walls">
+      <static>true</static>
+      <link name="walls">
+        <collision name="north_collision">
+          <pose>0 8 -1 0 0 0</pose>
+          <geometry><box><size>16 0.15 2</size></box></geometry>
+        </collision>
+        <visual name="north_visual">
+          <pose>0 8 -1 0 0 0</pose>
+          <geometry><box><size>16 0.15 2</size></box></geometry>
+          <material><ambient>0.65 0.72 0.75 1</ambient><diffuse>0.65 0.72 0.75 1</diffuse></material>
+        </visual>
+        <collision name="south_collision">
+          <pose>0 -8 -1 0 0 0</pose>
+          <geometry><box><size>16 0.15 2</size></box></geometry>
+        </collision>
+        <visual name="south_visual">
+          <pose>0 -8 -1 0 0 0</pose>
+          <geometry><box><size>16 0.15 2</size></box></geometry>
+          <material><ambient>0.65 0.72 0.75 1</ambient><diffuse>0.65 0.72 0.75 1</diffuse></material>
+        </visual>
+        <collision name="east_collision">
+          <pose>8 0 -1 0 0 0</pose>
+          <geometry><box><size>0.15 12 2</size></box></geometry>
+        </collision>
+        <visual name="east_visual">
+          <pose>8 0 -1 0 0 0</pose>
+          <geometry><box><size>0.15 12 2</size></box></geometry>
+          <material><ambient>0.65 0.72 0.75 1</ambient><diffuse>0.65 0.72 0.75 1</diffuse></material>
+        </visual>
+        <collision name="west_collision">
+          <pose>-8 0 -1 0 0 0</pose>
+          <geometry><box><size>0.15 12 2</size></box></geometry>
+        </collision>
+        <visual name="west_visual">
+          <pose>-8 0 -1 0 0 0</pose>
+          <geometry><box><size>0.15 12 2</size></box></geometry>
+          <material><ambient>0.65 0.72 0.75 1</ambient><diffuse>0.65 0.72 0.75 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="surface_reference">
+      <static>true</static>
+      <pose>0 0 0.02 0 0 0</pose>
+      <link name="surface">
+        <visual name="water_surface">
+          <geometry><box><size>16 16 0.015</size></box></geometry>
+          <material>
+            <ambient>0.05 0.35 0.55 0.18</ambient>
+            <diffuse>0.05 0.35 0.55 0.18</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="test_auv">
+      <pose>0 0 0.0 0 0 0</pose>
+      <link name="base_link">
+        <inertial>
+          <mass>8.0</mass>
+          <inertia>
+            <ixx>0.14</ixx><iyy>0.32</iyy><izz>0.38</izz>
+            <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+          </inertia>
+        </inertial>
+        <collision name="hull_collision">
+          <geometry><box><size>0.8 0.42 0.22</size></box></geometry>
+        </collision>
+        <visual name="hull">
+          <geometry><box><size>0.8 0.42 0.22</size></box></geometry>
+          <material>
+            <ambient>0.9 0.46 0.08 1</ambient>
+            <diffuse>0.95 0.52 0.1 1</diffuse>
+          </material>
+        </visual>
+        <visual name="bow_marker">
+          <pose>0.43 0 0 0 1.5708 0</pose>
+          <geometry><cone><radius>0.15</radius><length>0.25</length></cone></geometry>
+          <material>
+            <ambient>0.95 0.12 0.08 1</ambient>
+            <diffuse>0.95 0.12 0.08 1</diffuse>
+          </material>
+        </visual>
+        <visual name="port_thruster">
+          <pose>0.05 0.23 0 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.07</radius><length>0.12</length></cylinder></geometry>
+          <material><ambient>0.15 0.16 0.18 1</ambient><diffuse>0.15 0.16 0.18 1</diffuse></material>
+        </visual>
+        <visual name="starboard_thruster">
+          <pose>0.05 -0.23 0 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.07</radius><length>0.12</length></cylinder></geometry>
+          <material><ambient>0.15 0.16 0.18 1</ambient><diffuse>0.15 0.16 0.18 1</diffuse></material>
+        </visual>
+        <visual name="vertical_front_thruster">
+          <pose>0.24 0 0 0 0 0</pose>
+          <geometry><cylinder><radius>0.06</radius><length>0.12</length></cylinder></geometry>
+          <material><ambient>0.12 0.14 0.16 1</ambient><diffuse>0.12 0.14 0.16 1</diffuse></material>
+        </visual>
+        <visual name="vertical_rear_thruster">
+          <pose>-0.24 0 0 0 0 0</pose>
+          <geometry><cylinder><radius>0.06</radius><length>0.12</length></cylinder></geometry>
+          <material><ambient>0.12 0.14 0.16 1</ambient><diffuse>0.12 0.14 0.16 1</diffuse></material>
+        </visual>
+      </link>
+      <plugin filename="gz-sim-velocity-control-system"
+              name="gz::sim::systems::VelocityControl">
+        <topic>/model/test_auv/cmd_vel</topic>
+      </plugin>
+      <plugin filename="gz-sim-pose-publisher-system"
+              name="gz::sim::systems::PosePublisher">
+        <publish_model_pose>true</publish_model_pose>
+        <publish_link_pose>false</publish_link_pose>
+        <use_pose_vector_msg>false</use_pose_vector_msg>
+        <update_frequency>50</update_frequency>
+        <topic>/model/test_auv/pose</topic>
+      </plugin>
+    </model>
+  </world>
+</sdf>

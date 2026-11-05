@@ -114,6 +114,9 @@ class DropperMissionNode(rclpy.node.Node):
         self.task_completed_pub = self.create_publisher(
             String, '/mission/task_completed', 10
         )
+        self.select_source_pub = self.create_publisher(
+            String, '/control/select_source', 10
+        )
         self.active_task = 'idle'
         self.task_active = False
 
@@ -177,7 +180,10 @@ class DropperMissionNode(rclpy.node.Node):
             self.task_completed_pub.publish(String(data='dropper'))
 
     def active_task_callback(self, message):
+        previous_task = self.active_task
         self.active_task = message.data.strip().lower()
+        if self.active_task == 'dropper' and previous_task != 'dropper':
+            self.select_source_pub.publish(String(data='dropper'))
 
     def bin_detection_callback(self, message):
         self.blackboard.bin_detection = message

@@ -177,6 +177,8 @@ First observe detections and requested motion without enabling the actuators:
 ```sh
 ros2 topic echo /vision/bin_detection
 ros2 topic echo /control/requests/dropper
+ros2 topic echo /control/selected_command_vel
+ros2 topic echo /control/status
 ros2 run rqt_image_view rqt_image_view
 ```
 
@@ -224,18 +226,22 @@ ros2 run auv_mission_planner reactive_control_layer --ros-args \
   -p serial_baud:=115200
 ```
 
-The controller subscribes to `/control/requests/dropper` and
-`/actuators/gripper_open`, publishes the selected command on
-`/control/selected_cmd_vel`, and transmits six-axis motion plus gripper state
-over UART. It starts disabled and sends stop frames until enabled. Configure
-`serial_port` and `serial_baud` for the actual connection. The Raspberry Pi
-receiver must decode the matching 16-byte `0xAA 0x55` frame; that receiver is
-outside this repository and has not been verified here.
+When `/mission/active_task` is `dropper`, the dropper node selects `dropper` as
+the reactive controller source and publishes its movement requests on
+`/control/requests/dropper`. The controller publishes the selected command on
+both `/control/selected_cmd_vel` (legacy) and `/control/selected_command_vel`,
+and transmits six-axis motion plus gripper state over UART. It starts disabled
+and sends stop frames until enabled. Configure `serial_port` and `serial_baud`
+for the actual connection. The Raspberry Pi receiver must decode the matching
+16-byte `0xAA 0x55` frame; that receiver is outside this repository and has not
+been verified here.
 
 For a physical test, secure the AUV and clear the actuator mechanism first.
-Start the controller and dropper mission node while disabled; confirm the
-vision input and requested/selected motion topics first. Only after the
-Raspberry Pi receiver and actuators are ready, publish enable from a ROS 2
+Start the controller and dropper mission node while disabled, activate
+`dropper` with `/mission/active_task`, and confirm `/control/status` reports
+`source=dropper` while inspecting the requested and selected command topics.
+The selected command remains zero until `/control/enable` is true. Only after
+the Raspberry Pi receiver and actuators are ready, publish enable from a ROS 2
 terminal on the same domain:
 
 ```sh

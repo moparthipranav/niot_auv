@@ -1,0 +1,54 @@
+/mission_sequencer_node:
+  ros__parameters:
+    command_topic: /control/request
+    dry_run_topic: /cmd_vel_dry
+    depth_topic: /sensors/depth
+    dry_run: true
+    rate_hz: 20.0
+    start_delay_s: 5.0
+    settle_s: 1.0
+    slew_rate_per_s: 1.0
+    max_depth_m: 1.5
+    max_total_runtime_s: 240.0
+    abort_surfaces: true
+    surface_distance_m: 1.0
+    surge_speed_mps: 0.15
+    heave_speed_mps: 0.05
+    yaw_rate_dps: 4.5
+    surge_cmd: 0.2
+    heave_cmd: 0.2
+    yaw_cmd: 0.2
+    time_scale: 1.0
+    steps_json: >-
+      [{"name":"dive_to_1m","type":"heave","command":[0,0,-1,0],"scale":"heave_cmd","distance_m":1.0,"duration_s":20.0},
+      {"name":"forward_1","type":"surge","command":[1,0,0,0],"scale":"surge_cmd","distance_m":3.0,"duration_s":20.0},
+      {"name":"turn_right_1","type":"yaw","command":[0,0,0,-1],"scale":"yaw_cmd","angle_deg":90.0,"duration_s":20.0},
+      {"name":"forward_2","type":"surge","command":[1,0,0,0],"scale":"surge_cmd","distance_m":3.0,"duration_s":20.0},
+      {"name":"turn_right_2","type":"yaw","command":[0,0,0,-1],"scale":"yaw_cmd","angle_deg":90.0,"duration_s":20.0},
+      {"name":"forward_3","type":"surge","command":[1,0,0,0],"scale":"surge_cmd","distance_m":3.0,"duration_s":20.0},
+      {"name":"turn_left","type":"yaw","command":[0,0,0,1],"scale":"yaw_cmd","angle_deg":90.0,"duration_s":20.0},
+      {"name":"forward_4","type":"surge","command":[1,0,0,0],"scale":"surge_cmd","distance_m":3.0,"duration_s":20.0},
+      {"name":"surface","type":"heave","command":[0,0,1,0],"scale":"heave_cmd","distance_m":1.0,"duration_s":20.0}]
+/thruster_cmd_monitor:
+  ros__parameters:
+    command_topic: /control/selected_cmd_vel
+    state_topic: /mission_sequencer_node/state
+    minimum_rate_hz: 10.0
+    neutral_pwm_us: 1500
+    minimum_pwm_us: 1100
+    maximum_pwm_us: 1900
+    thruster_names:
+      - front_left
+      - front_right
+      - rear_left
+      - rear_right
+      - vertical_front
+      - vertical_rear
+    mixing_matrix: [
+      1.0, 1.0, 0.0, -1.0,
+      1.0, -1.0, 0.0, 1.0,
+      1.0, -1.0, 0.0, -1.0,
+      1.0, 1.0, 0.0, 1.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0, 0.0
+    ]

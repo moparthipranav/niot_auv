@@ -43,6 +43,7 @@ class TestReactiveControlCommunication(unittest.TestCase):
         executor = SingleThreadedExecutor()
         mission_nodes = []
         selected_commands = []
+        selected_command_vels = []
 
         class RecordingSerial:
             def __init__(self):
@@ -81,6 +82,12 @@ class TestReactiveControlCommunication(unittest.TestCase):
             selected_commands.append,
             10,
         )
+        probe.create_subscription(
+            Twist,
+            '/control/selected_command_vel',
+            selected_command_vels.append,
+            10,
+        )
 
         mission_types = (
             ('path', PathMissionNode),
@@ -103,6 +110,9 @@ class TestReactiveControlCommunication(unittest.TestCase):
                     and source_publisher.get_subscription_count() > 0
                     and (
                         controller.selected_twist_pub.get_subscription_count() > 0
+                    )
+                    and (
+                        controller.selected_command_vel_pub.get_subscription_count() > 0
                     )
                 ),
             ))
@@ -133,6 +143,7 @@ class TestReactiveControlCommunication(unittest.TestCase):
                 command.linear.x = expected_speed
                 mission.cmd_pub.publish(command)
                 selected_commands.clear()
+                selected_command_vels.clear()
 
                 forwarded = self._spin_until(
                     executor,
@@ -144,6 +155,18 @@ class TestReactiveControlCommunication(unittest.TestCase):
                 self.assertTrue(
                     forwarded,
                     f'{source} mission command was not forwarded',
+                )
+                alias_forwarded = self._spin_until(
+                    executor,
+                    lambda: any(
+                        abs(message.linear.x - expected_speed) < 1e-6
+                        for message in selected_command_vels
+                    ),
+                )
+                self.assertTrue(
+                    alias_forwarded,
+                    f'{source} mission command was not published on '
+                    '/control/selected_command_vel',
                 )
                 if index == 1:
                     frame_forwarded = self._spin_until(
@@ -172,18 +195,50 @@ class TestReactiveControlCommunication(unittest.TestCase):
             ))
             active_task_publisher.publish(String(data='dropper'))
             self.assertTrue(self._spin_until(
-                executor, lambda: dropper.active_task == 'dropper'
-            ))
-            source_publisher.publish(String(data='dropper'))
-            self.assertTrue(self._spin_until(
                 executor,
-                lambda: controller.selected_source == 'dropper',
+                lambda: (
+                    dropper.active_task == 'dropper'
+                    and controller.selected_source == 'dropper'
+                ),
             ))
 
             detection = BinDetection()
-            detection.header.stamp = probe.get_clock().now().to_msg()
+            selected_commands.clear()
+
+            def publish_missing_detection_and_check_search():
+                detection.header.stamp = probe.get_clock().now().to_msg()
+                bin_detection_publisher.publish(detection)
+                return any(
+                    abs(message.linear.x - 0.12) < 1e-6
+                    for message in selected_commands
+                )
+
+            search_forwarded = self._spin_until(
+                executor,
+                publish_missing_detection_and_check_search,
+            )
+            self.assertTrue(
+                search_forwarded,
+                'dropper fallback search command did not reach the controller',
+            )
+            search_frame_forwarded = self._spin_until(
+                executor,
+                lambda: any(
+                    frame[0:2] == b'\xaa\x55'
+                    and struct.unpack('>hhhhhhB', frame[2:15])[0] == 120
+                    and crc8(frame[2:15]) == frame[15]
+                    for frame in serial.frames
+                ),
+            )
+            self.assertTrue(
+                search_frame_forwarded,
+                'dropper search command was not encoded into a valid '
+                'Raspberry Pi serial frame',
+            )
+
             detection.detected = True
             detection.marker_detected = True
+            detection.marker_label = 'X'
             detection.x = 0.4
             detection.y = 0.0
             detection.z = 0.9
@@ -221,35 +276,6 @@ class TestReactiveControlCommunication(unittest.TestCase):
                 'Raspberry Pi serial frame',
             )
 
-            detection = BinDetection()
-            detection.header.stamp = probe.get_clock().now().to_msg()
-            bin_detection_publisher.publish(detection)
-            selected_commands.clear()
-            search_forwarded = self._spin_until(
-                executor,
-                lambda: any(
-                    abs(message.angular.z - 0.25) < 1e-6
-                    for message in selected_commands
-                ),
-            )
-            self.assertTrue(
-                search_forwarded,
-                'dropper fallback search command did not reach the controller',
-            )
-            search_frame_forwarded = self._spin_until(
-                executor,
-                lambda: any(
-                    frame[0:2] == b'\xaa\x55'
-                    and struct.unpack('>hhhhhhB', frame[2:15])[5] == 250
-                    and crc8(frame[2:15]) == frame[15]
-                    for frame in serial.frames
-                ),
-            )
-            self.assertTrue(
-                search_frame_forwarded,
-                'dropper search command was not encoded into a valid '
-                'Raspberry Pi serial frame',
-            )
         finally:
             executor.shutdown()
             for node in mission_nodes:

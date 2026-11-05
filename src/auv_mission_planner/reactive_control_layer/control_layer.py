@@ -139,6 +139,9 @@ class ReactiveControlLayer(Node):
         self.selected_twist_pub = self.create_publisher(
             Twist, '/control/selected_cmd_vel', 10
         )
+        self.selected_command_vel_pub = self.create_publisher(
+            Twist, '/control/selected_command_vel', 10
+        )
         self.status_pub = self.create_publisher(
             String, '/control/status', 10
         )
@@ -251,6 +254,7 @@ class ReactiveControlLayer(Node):
 
         # Publish the merged Twist for debugging / visualization
         self.selected_twist_pub.publish(command)
+        self.selected_command_vel_pub.publish(command)
 
         # Send over serial to Raspberry Pi
         self._send_serial(command, gripper_open=self.gripper_open)
