@@ -309,6 +309,33 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         self.tree.tick()
         self.assertEqual(search_node.leg_duration, 8.0)
 
+    def test_search_resumes_same_leg_after_tracking_a_partial_detection(self):
+        self.set_detection(detected=False, marker_detected=False)
+        self.tree.tick()
+        search_node = self.root.children[1].children[0]
+
+        self.now += 1.0
+        self.set_detection(x=0.4, y=0.0, z=2.5, marker_detected=False)
+        self.tree.tick()
+        self.assertAlmostEqual(self.last_cmd.linear.y, -0.14)
+        self.assertEqual(search_node.status, py_trees.common.Status.FAILURE)
+        self.assertAlmostEqual(search_node.phase_elapsed, 1.0)
+
+        self.now += 2.0
+        self.set_detection(detected=False, marker_detected=False)
+        self.tree.tick()
+
+        self.assertEqual(search_node.status, py_trees.common.Status.RUNNING)
+        self.assertEqual(search_node.phase, "forward")
+        self.assertEqual(search_node.leg_duration, 4.0)
+        self.assertAlmostEqual(self.last_cmd.linear.x, 0.12)
+        self.assertAlmostEqual(self.last_cmd.linear.y, 0.0)
+
+        self.now += 3.1
+        self.set_detection(detected=False, marker_detected=False)
+        self.tree.tick()
+        self.assertEqual(search_node.phase, "turn")
+
     def test_stale_detection_cannot_drive_or_release(self):
         self.set_detection(x=0.4, z=0.35, age=2.0)
 
@@ -334,19 +361,39 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         self.assertAlmostEqual(self.last_cmd.linear.z, 0.0)
         self.assertFalse(self.last_gripper.data)
 
-    def test_wrong_marker_is_never_selected_or_released(self):
-        self.set_detection(marker_label='O')
+    def test_unmarked_bin_immediately_commands_motion_toward_its_offset(self):
+        self.set_detection(
+            x=0.4, y=0.3, z=2.5, marker_detected=False,
+        )
 
         self.tree.tick()
 
-        self.assertAlmostEqual(self.last_cmd.linear.x, 0.12)
+        self.assertAlmostEqual(self.last_cmd.linear.y, -0.14)
+        self.assertFalse(self.last_gripper.data)
+        search_node = self.root.children[1].children[0]
+        self.assertEqual(search_node.status, py_trees.common.Status.FAILURE)
+
+        self.set_detection(x=0.0, y=0.3, z=2.5, marker_detected=False)
+        self.tree.tick()
+        self.assertAlmostEqual(self.last_cmd.linear.x, -0.09)
+
+    def test_wrong_marker_is_never_selected_or_released(self):
+        self.set_detection(x=0.4, marker_label='O')
+
+        self.tree.tick()
+
+        self.assertAlmostEqual(self.last_cmd.linear.y, -0.14)
         self.assertEqual(
             self.root.children[0].children[0].status,
             py_trees.common.Status.FAILURE,
         )
+        self.assertEqual(
+            self.root.children[2].status,
+            py_trees.common.Status.RUNNING,
+        )
         self.assertFalse(self.last_gripper.data)
 
-    def test_wrong_marker_during_confirmation_resumes_search(self):
+    def test_wrong_marker_during_confirmation_switches_to_bin_approach(self):
         root = create_dropper_tree(
             self.cmd_pub, self.gripper_pub, clock=lambda: self.now,
             detection_confirm_sec=1.0, target_marker='X',
@@ -363,14 +410,20 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         confirm_node = root.children[0].children[1]
         search_node = root.children[1].children[0]
         self.assertEqual(confirm_node.status, py_trees.common.Status.FAILURE)
-        self.assertEqual(search_node.status, py_trees.common.Status.RUNNING)
-        self.assertAlmostEqual(self.last_cmd.linear.x, 0.12)
+        self.assertEqual(
+            root.children[2].status, py_trees.common.Status.RUNNING
+        )
+        self.assertEqual(search_node.status, py_trees.common.Status.FAILURE)
+        self.assertEqual(self.last_cmd, Twist())
         self.assertFalse(self.last_gripper.data)
 
     def test_search_stops_only_after_requested_marker_is_acquired(self):
         self.set_detection(marker_label='O')
         self.tree.tick()
-        self.assertAlmostEqual(self.last_cmd.linear.x, 0.12)
+        self.assertEqual(
+            self.root.children[2].status, py_trees.common.Status.RUNNING
+        )
+        self.assertEqual(self.last_cmd, Twist())
 
         self.set_detection(marker_label='X')
         self.tree.tick()

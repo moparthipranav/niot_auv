@@ -28,7 +28,7 @@ from py_trees.common import Status
 
 DETECTION_MAX_AGE_SEC = 0.5
 DEFAULT_MISS_LIMIT = 5
-TICK_PERIOD_SEC = 0.1
+TICK_PERIOD_SEC = 0.2
 
 
 def clamp(value, limit):

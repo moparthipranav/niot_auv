@@ -2,6 +2,7 @@ import time
 import unittest
 
 from auv_mission_planner.buoy_task_tree import create_buoy_tree
+from auv_mission_planner.buoy_task_behaviors import TICK_PERIOD_SEC
 from geometry_msgs.msg import Twist
 import py_trees
 
@@ -62,14 +63,17 @@ class TestBuoyTaskTree(unittest.TestCase):
         self.blackboard.buoy_bbox_fraction = 0.0
         self.blackboard.norm_x = 0.8
         self.blackboard.norm_y = 0.8
-        for _ in range(40):
+        retreat_check_ticks = round(
+            (approach.push_duration + 0.4) / TICK_PERIOD_SEC
+        )
+        for _ in range(retreat_check_ticks):
             self.tree.tick()
 
         self.assertAlmostEqual(self.last_cmd.linear.x, -0.15)
         self.assertAlmostEqual(self.last_cmd.linear.z, 0.0)
         self.assertAlmostEqual(self.last_cmd.angular.z, 0.0)
 
-        for _ in range(10):
+        for _ in range(3):
             self.tick_with_fresh_detection()
 
         rise = self.root.children[2]
@@ -81,7 +85,7 @@ class TestBuoyTaskTree(unittest.TestCase):
             else:
                 break
 
-        self.assertGreaterEqual(len(rise_commands), 20)
+        self.assertGreaterEqual(len(rise_commands), 10)
         self.assertTrue(
             all(
                 earlier < later
@@ -90,7 +94,7 @@ class TestBuoyTaskTree(unittest.TestCase):
         )
         self.assertGreaterEqual(rise_commands[0], 0.1)
         self.assertLess(rise_commands[0], 0.12)
-        self.assertGreater(rise_commands[-1], 0.28)
+        self.assertGreater(rise_commands[-1], 0.26)
         self.assertLessEqual(rise_commands[-1], 0.3)
         self.assertEqual(rise.status, py_trees.common.Status.SUCCESS)
 

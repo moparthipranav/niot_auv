@@ -9,6 +9,7 @@ from auv_interfaces.msg import BinDetection
 from py_trees.common import Status
 
 from auv_mission_planner.dropper_behaviors import (
+    CheckBinDetected,
     CheckTargetBin,
     ConfirmBinDetection,
     CheckBinAligned,
@@ -24,7 +25,10 @@ from auv_mission_planner.dropper_behaviors import (
 def create_dropper_tree(cmd_publisher, gripper_publisher, clock=None,
                         max_detection_age=0.75, alignment_tolerance=0.05,
                         detection_confirm_sec=1.0, drop_altitude=1.0,
-                        target_marker='X'):
+                        target_marker='X', search_forward_command=0.12,
+                        search_turn_command=0.25,
+                        search_initial_leg_duration_s=4.0,
+                        search_turn_duration_s=6.28318530718):
     clock = clock or time.time
     if target_marker is not None:
         target_marker = target_marker.strip().upper()
@@ -44,25 +48,40 @@ def create_dropper_tree(cmd_publisher, gripper_publisher, clock=None,
         max_age=max_detection_age,
     )
 
-    align_seq = py_trees.composites.Sequence(name="CenterOverBin", memory=False)
-    center_sway = CenterBinSway(
-        cmd_publisher, deadband=alignment_tolerance, clock=clock,
-        max_age=max_detection_age, name="CenterBinSway"
-    )
-    center_surge = CenterBinSurge(
-        cmd_publisher, deadband=alignment_tolerance, clock=clock,
-        max_age=max_detection_age, name="CenterBinSurge"
-    )
-    align_seq.add_children([center_sway, center_surge])
+    def create_alignment_selector(name_prefix):
+        align_seq = py_trees.composites.Sequence(
+            name=f"{name_prefix}CenterOverBin", memory=False
+        )
+        align_seq.add_children([
+            CenterBinSway(
+                cmd_publisher,
+                deadband=alignment_tolerance,
+                clock=clock,
+                max_age=max_detection_age,
+                name=f"{name_prefix}CenterBinSway",
+            ),
+            CenterBinSurge(
+                cmd_publisher,
+                deadband=alignment_tolerance,
+                clock=clock,
+                max_age=max_detection_age,
+                name=f"{name_prefix}CenterBinSurge",
+            ),
+        ])
+        alignment_check = CheckBinAligned(
+            tolerance=alignment_tolerance,
+            clock=clock,
+            max_age=max_detection_age,
+            name=f"{name_prefix}BinAligned",
+        )
+        selector = py_trees.composites.Selector(
+            name=f"{name_prefix}AlignToBin", memory=False
+        )
+        selector.add_children([alignment_check, align_seq])
+        return selector
 
-    alignment_check = CheckBinAligned(
-        tolerance=alignment_tolerance, clock=clock,
-        max_age=max_detection_age,
-    )
-    align_selector = py_trees.composites.Selector(
-        name="AlignToBin", memory=False
-    )
-    align_selector.add_children([alignment_check, align_seq])
+    align_selector = create_alignment_selector("Target")
+    approach_align_selector = create_alignment_selector("Approach")
 
     descend_alt = DescendToDropAltitude(
         cmd_publisher, target_altitude=drop_altitude, clock=clock,
@@ -78,7 +97,14 @@ def create_dropper_tree(cmd_publisher, gripper_publisher, clock=None,
     )
     wait_for_marker = WaitForBinMarker(
         cmd_publisher, target_marker=target_marker,
-        clock=clock, max_age=max_detection_age
+        clock=clock, max_age=max_detection_age, name="WaitForTargetMarker"
+    )
+    approach_wait_for_marker = WaitForBinMarker(
+        cmd_publisher,
+        target_marker=target_marker,
+        clock=clock,
+        max_age=max_detection_age,
+        name="WaitForMarkerAfterApproach",
     )
 
     drop_seq.add_children(
@@ -86,14 +112,31 @@ def create_dropper_tree(cmd_publisher, gripper_publisher, clock=None,
          wait_for_marker, descend_alt, wait_for_stability, release_payload]
     )
 
-    # 2. Fallback Search Branch
+    # 2. Approach any visible bin, even before its marker is recognized.
+    bin_approach_seq = py_trees.composites.Sequence(
+        name="ApproachVisibleBin", memory=False
+    )
+    bin_approach_seq.add_children([
+        CheckBinDetected(clock=clock, max_age=max_detection_age),
+        approach_align_selector,
+        approach_wait_for_marker,
+    ])
+
+    # 3. Fallback expanding-square search
     search_seq = py_trees.composites.Sequence(name="SearchPhaseRoot", memory=True)
     search_sweep = BinSearchSweep(
-        cmd_publisher, clock=clock, name="BinSearchSweep"
+        cmd_publisher,
+        clock=clock,
+        forward_speed=search_forward_command,
+        turn_speed=search_turn_command,
+        initial_leg_duration=search_initial_leg_duration_s,
+        turn_duration=search_turn_duration_s,
+        max_detection_age=max_detection_age,
+        name="BinSearchSweep",
     )
     search_seq.add_children([search_sweep])
 
-    root.add_children([drop_seq, search_seq])
+    root.add_children([drop_seq, search_seq, bin_approach_seq])
     return root
 
 class DropperMissionNode(rclpy.node.Node):
@@ -102,11 +145,27 @@ class DropperMissionNode(rclpy.node.Node):
         self.declare_parameter('detection_confirm_sec', 1.0)
         self.declare_parameter('drop_altitude', 1.0)
         self.declare_parameter('target_marker', 'X')
+        self.declare_parameter('search_forward_command', 0.12)
+        self.declare_parameter('search_turn_command', 0.25)
+        self.declare_parameter('search_initial_leg_duration_s', 4.0)
+        self.declare_parameter('search_turn_duration_s', 6.28318530718)
         detection_confirm_sec = float(
             self.get_parameter('detection_confirm_sec').value
         )
         drop_altitude = float(self.get_parameter('drop_altitude').value)
         target_marker = str(self.get_parameter('target_marker').value)
+        search_forward_command = float(
+            self.get_parameter('search_forward_command').value
+        )
+        search_turn_command = float(
+            self.get_parameter('search_turn_command').value
+        )
+        search_initial_leg_duration_s = float(
+            self.get_parameter('search_initial_leg_duration_s').value
+        )
+        search_turn_duration_s = float(
+            self.get_parameter('search_turn_duration_s').value
+        )
 
         # Publishers
         self.cmd_pub = self.create_publisher(Twist, '/control/requests/dropper', 10)
@@ -128,6 +187,10 @@ class DropperMissionNode(rclpy.node.Node):
             detection_confirm_sec=detection_confirm_sec,
             drop_altitude=drop_altitude,
             target_marker=target_marker,
+            search_forward_command=search_forward_command,
+            search_turn_command=search_turn_command,
+            search_initial_leg_duration_s=search_initial_leg_duration_s,
+            search_turn_duration_s=search_turn_duration_s,
         )
         self.tree = py_trees_ros.trees.BehaviourTree(
             root=tree_root,
@@ -164,13 +227,14 @@ class DropperMissionNode(rclpy.node.Node):
         )
 
         self.tree.setup(timeout=15.0, node=self)
-        self.timer = self.create_timer(0.1, self.tick_tree)  # 10 Hz Execution
+        self.timer = self.create_timer(0.2, self.tick_tree)  # 5 Hz Execution
 
     def tick_tree(self):
         if self.active_task != 'dropper':
             if self.task_active:
                 self.tree.root.stop(Status.INVALID)
                 self.task_active = False
+                self.cmd_pub.publish(Twist())
                 self.gripper_pub.publish(Bool(data=False))
             return
 
@@ -203,6 +267,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        node.cmd_pub.publish(Twist())
         node.tree.shutdown()
         node.destroy_node()
         rclpy.shutdown()

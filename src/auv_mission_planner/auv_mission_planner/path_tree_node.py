@@ -72,7 +72,7 @@ class PathMissionNode(rclpy.node.Node):
 
         # Setup tree with ROS node interface
         self.tree.setup(timeout=15.0, node=self)
-        self.timer = self.create_timer(0.1, self.tick_tree)  # 10 Hz tick loop
+        self.timer = self.create_timer(0.2, self.tick_tree)  # 5 Hz tick loop
 
     def tick_tree(self):
         self.tree.tick()

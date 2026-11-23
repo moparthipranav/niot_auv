@@ -4,6 +4,9 @@ Launch with:
   ros2 launch auv_sim dropper_test.launch.py
 
 Set visualize:=false to disable the annotated bin-detection image viewer.
+The debug image is published on /vision/bin_detection/debug_image; to open it
+later, run:
+  ros2 run rqt_image_view rqt_image_view /vision/bin_detection/debug_image
 """
 
 import os
@@ -29,6 +32,12 @@ def generate_launch_description():
     drop_altitude = LaunchConfiguration('drop_altitude')
     target_marker = LaunchConfiguration('target_marker')
     visualize = LaunchConfiguration('visualize')
+    search_forward_command = LaunchConfiguration('search_forward_command')
+    search_turn_command = LaunchConfiguration('search_turn_command')
+    search_initial_leg_duration_s = LaunchConfiguration(
+        'search_initial_leg_duration_s'
+    )
+    search_turn_duration_s = LaunchConfiguration('search_turn_duration_s')
     world = os.path.join(
         get_package_share_directory('auv_sim'),
         'worlds',
@@ -52,6 +61,26 @@ def generate_launch_description():
             'visualize',
             default_value='true',
             description='Open an image viewer for annotated bin detections.',
+        ),
+        DeclareLaunchArgument(
+            'search_forward_command',
+            default_value='0.12',
+            description='Normalized forward command for expanding-square search.',
+        ),
+        DeclareLaunchArgument(
+            'search_turn_command',
+            default_value='0.25',
+            description='Normalized yaw command for each search corner.',
+        ),
+        DeclareLaunchArgument(
+            'search_initial_leg_duration_s',
+            default_value='4.0',
+            description='Initial search side duration; grows after every two sides.',
+        ),
+        DeclareLaunchArgument(
+            'search_turn_duration_s',
+            default_value='6.28318530718',
+            description='Duration for each open-loop 90-degree search corner.',
         ),
         ExecuteProcess(
             cmd=['gz', 'sim', '-r', world],
@@ -123,6 +152,11 @@ def generate_launch_description():
                         'use_sim_time': True,
                         'drop_altitude': drop_altitude,
                         'target_marker': target_marker,
+                        'search_forward_command': search_forward_command,
+                        'search_turn_command': search_turn_command,
+                        'search_initial_leg_duration_s':
+                            search_initial_leg_duration_s,
+                        'search_turn_duration_s': search_turn_duration_s,
                     }],
                     output='screen',
                 ),

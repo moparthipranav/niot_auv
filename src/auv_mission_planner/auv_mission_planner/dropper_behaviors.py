@@ -289,7 +289,8 @@ class CenterBinSway(py_trees.behaviour.Behaviour):
         return Status.RUNNING
 
     def terminate(self, new_status):
-        self.cmd_pub.publish(Twist())
+        if new_status != Status.INVALID:
+            self.cmd_pub.publish(Twist())
 
 class CenterBinSurge(py_trees.behaviour.Behaviour): # Check this behaviour as we are using a downward camera
     """Action node: Regulates forward/backward surge(linear.x) to center over the bin vertically."""
@@ -323,7 +324,8 @@ class CenterBinSurge(py_trees.behaviour.Behaviour): # Check this behaviour as we
         return Status.RUNNING
 
     def terminate(self, new_status):
-        self.cmd_pub.publish(Twist())
+        if new_status != Status.INVALID:
+            self.cmd_pub.publish(Twist())
 
 class DescendToDropAltitude(py_trees.behaviour.Behaviour):
     """Action node: Adjusts vertical heave to lower the AUV to the optimal drop altitude. The optimal drop altitude depends on the weight and buoyancy of the payload."""
@@ -476,9 +478,10 @@ class ReleasePayloadGripper(py_trees.behaviour.Behaviour):
         self.gripper_pub.publish(Bool(data=False))
 
 class BinSearchSweep(py_trees.behaviour.Behaviour):
-    """Search expanding square legs until the requested bin is acquired."""
+    """Search expanding square legs until any fresh bin is visible."""
     def __init__(self, cmd_publisher, clock=time.time, forward_speed=0.12,
                  turn_speed=0.25, initial_leg_duration=4.0,
+                 turn_duration=None, max_detection_age=0.75,
                  name="BinSearchSweep"):
         super().__init__(name)
         self.cmd_pub = cmd_publisher
@@ -486,22 +489,54 @@ class BinSearchSweep(py_trees.behaviour.Behaviour):
         self.forward_speed = forward_speed
         self.turn_speed = turn_speed
         self.initial_leg_duration = initial_leg_duration
+        self.max_detection_age = max_detection_age
+        if turn_duration is None:
+            if not math.isfinite(self.turn_speed) or self.turn_speed <= 0.0:
+                raise ValueError("search turn command must be finite and positive")
+            turn_duration = (math.pi / 2) / self.turn_speed
+        self.turn_duration = turn_duration
+        if (
+            not math.isfinite(self.forward_speed)
+            or not 0.0 < self.forward_speed <= 1.0
+            or not math.isfinite(self.turn_speed)
+            or not 0.0 < self.turn_speed <= 1.0
+            or not math.isfinite(self.initial_leg_duration)
+            or self.initial_leg_duration <= 0.0
+            or not math.isfinite(self.turn_duration)
+            or self.turn_duration <= 0.0
+            or not math.isfinite(self.max_detection_age)
+            or self.max_detection_age <= 0.0
+        ):
+            raise ValueError(
+                "search commands must be in (0, 1] and durations/age must be positive"
+            )
         self.phase_start = None
         self.phase = "forward"
         self.leg_duration = initial_leg_duration
         self.legs_at_duration = 0
+        self.phase_elapsed = 0.0
+        self.blackboard = py_trees.blackboard.Client(name=self.name)
+        self.blackboard.register_key(
+            key="bin_detection", access=py_trees.common.Access.READ
+        )
 
     def initialise(self):
         if self.phase_start is None:
-            self.phase_start = self.clock()
+            self.phase_start = self.clock() - self.phase_elapsed
 
     def update(self):
+        if fresh_bin_detection(
+                self.blackboard, self.clock, self.max_detection_age) is not None:
+            self.feedback_message = "Bin visible; yielding to visual approach"
+            return Status.FAILURE
+
         elapsed = self.clock() - self.phase_start
         twist = Twist()
         if self.phase == "forward":
             if elapsed + 1e-9 >= self.leg_duration:
                 self.phase = "turn"
                 self.phase_start = self.clock()
+                self.phase_elapsed = 0.0
                 self.legs_at_duration += 1
                 if self.legs_at_duration == 2:
                     self.legs_at_duration = 0
@@ -509,19 +544,25 @@ class BinSearchSweep(py_trees.behaviour.Behaviour):
                 return Status.RUNNING
             twist.linear.x = self.forward_speed
         else:
-            turn_duration = (math.pi / 2) / self.turn_speed
-            if elapsed + 1e-9 >= turn_duration:
+            if elapsed + 1e-9 >= self.turn_duration:
                 self.phase = "forward"
                 self.phase_start = self.clock()
+                self.phase_elapsed = 0.0
                 return Status.RUNNING
             twist.angular.z = self.turn_speed
         self.cmd_pub.publish(twist)
+        self.feedback_message = (
+            f"Expanding square: {self.phase} leg="
+            f"{self.leg_duration:.1f}s"
+        )
         return Status.RUNNING
 
     def terminate(self, new_status):
-        self.cmd_pub.publish(Twist())
-        if new_status == Status.INVALID:
+        if new_status != Status.FAILURE:
+            self.cmd_pub.publish(Twist())
+        if new_status in {Status.INVALID, Status.FAILURE}:
+            if self.phase_start is not None:
+                self.phase_elapsed = max(
+                    0.0, self.clock() - self.phase_start
+                )
             self.phase_start = None
-            self.phase = "forward"
-            self.leg_duration = self.initial_leg_duration
-            self.legs_at_duration = 0

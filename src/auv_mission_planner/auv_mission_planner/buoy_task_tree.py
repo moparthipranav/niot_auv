@@ -25,7 +25,7 @@ from auv_mission_planner.buoy_task_behaviors import (
 from rclpy.node import Node
 from std_msgs.msg import Bool, Float32, String
 
-TICK_PERIOD_SEC = 0.1
+TICK_PERIOD_SEC = 0.2
 BUOY_COLORS = ("red", "green", "yellow")
 DEFAULT_COLOR_CLASS_NAMES = {
     "red": "red,red_buoy,buoy_red,red buoy",

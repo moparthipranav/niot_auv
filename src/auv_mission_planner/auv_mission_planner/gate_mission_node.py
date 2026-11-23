@@ -74,7 +74,7 @@ class GateMissionNode(rclpy.node.Node):
         )
 
         self.tree.setup(timeout=15.0, node=self)
-        self.timer = self.create_timer(0.1, self.tick_tree) # 10 Hz Execution
+        self.timer = self.create_timer(0.2, self.tick_tree) # 5 Hz Execution
 
     def tick_tree(self):
         self.tree.tick()

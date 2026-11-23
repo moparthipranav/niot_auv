@@ -84,7 +84,7 @@ class TorpedoMissionNode(rclpy.node.Node):
             String, '/mission/active_task', self.active_task_callback, 10
         )
         self.tree.setup(timeout=15.0, node=self)
-        self.timer = self.create_timer(0.1, self.tick_tree)  # 10 Hz Tick
+        self.timer = self.create_timer(0.2, self.tick_tree)  # 5 Hz Tick
 
     def tick_tree(self):
         if self.active_task != 'torpedo':
