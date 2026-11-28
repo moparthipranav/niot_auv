@@ -102,17 +102,6 @@ class ConfirmBinDetection(py_trees.behaviour.Behaviour):
             self.confirmed = False
 
 
-def vehicle_is_stable(blackboard, clock, max_age):
-    """Return whether a true stability signal is recent."""
-    try:
-        stable = blackboard.vehicle_stable
-        received_at = blackboard.vehicle_stable_received_at
-    except (AttributeError, KeyError):
-        return False
-    age = clock() - received_at
-    return stable and 0 <= age <= max_age
-
-
 class CheckBinAligned(py_trees.behaviour.Behaviour):
     """Succeed when the bin is within the accepted horizontal alignment range."""
     def __init__(self, tolerance=0.05, clock=time.time, max_age=0.75,
@@ -367,37 +356,6 @@ class DescendToDropAltitude(py_trees.behaviour.Behaviour):
             self.cmd_pub.publish(Twist())
 
 
-class WaitForVehicleStable(py_trees.behaviour.Behaviour):
-    """Hold position until recent stable-state and bin data are available."""
-    def __init__(self, cmd_publisher, clock=time.time, max_age=0.75,
-                 name="WaitForVehicleStable"):
-        super().__init__(name)
-        self.cmd_pub = cmd_publisher
-        self.clock = clock
-        self.max_age = max_age
-        self.blackboard = py_trees.blackboard.Client(name=self.name)
-        self.blackboard.register_key(
-            key="bin_detection", access=py_trees.common.Access.READ
-        )
-        self.blackboard.register_key(
-            key="vehicle_stable", access=py_trees.common.Access.READ
-        )
-        self.blackboard.register_key(
-            key="vehicle_stable_received_at",
-            access=py_trees.common.Access.READ
-        )
-
-    def update(self):
-        detection = fresh_bin_detection(
-            self.blackboard, self.clock, self.max_age
-        )
-        if (detection is None or not vehicle_is_stable(
-                self.blackboard, self.clock, self.max_age)):
-            self.cmd_pub.publish(Twist())
-            return Status.RUNNING
-        return Status.SUCCESS
-
-
 class ReleasePayloadGripper(py_trees.behaviour.Behaviour):
     """Action node: Sends release signal to gripper actuator. (please clarify the gripper mechanism)"""
     def __init__(self, cmd_publisher, gripper_publisher, target_marker=None,
@@ -413,13 +371,6 @@ class ReleasePayloadGripper(py_trees.behaviour.Behaviour):
         self.blackboard = py_trees.blackboard.Client(name=self.name)
         self.blackboard.register_key(
             key="bin_detection", access=py_trees.common.Access.READ
-        )
-        self.blackboard.register_key(
-            key="vehicle_stable", access=py_trees.common.Access.READ
-        )
-        self.blackboard.register_key(
-            key="vehicle_stable_received_at",
-            access=py_trees.common.Access.READ
         )
         self.start_time = None
         self.released = False
@@ -454,13 +405,6 @@ class ReleasePayloadGripper(py_trees.behaviour.Behaviour):
             self.feedback_message = (
                 f"Waiting for target marker {self.target_marker}"
             )
-            return Status.RUNNING
-        if not vehicle_is_stable(
-                self.blackboard, self.clock, self.max_age):
-            self.gripper_pub.publish(Bool(data=False))
-            self.cmd_pub.publish(Twist())
-            self.start_time = None
-            self.feedback_message = "Waiting for stable vehicle"
             return Status.RUNNING
         if self.start_time is None:
             self.start_time = self.clock()

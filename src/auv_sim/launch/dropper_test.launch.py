@@ -180,12 +180,6 @@ def generate_launch_description():
                     'std_msgs/msg/String',
                     "{data: 'dropper'}",
                 ),
-                topic_pub(
-                    '/state/vehicle_stable',
-                    'std_msgs/msg/Bool',
-                    '{data: true}',
-                    rate='10',
-                ),
             ],
         ),
     ])

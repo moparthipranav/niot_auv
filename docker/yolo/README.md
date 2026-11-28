@@ -138,11 +138,9 @@ The dropper tree requires a fresh bin detection to remain valid for one second
 before it starts alignment. It can align on the bin outline before the marker is
 classified; it holds position after alignment until the marker is detected with
 confidence of at least 0.2. Measurements must be no older than 0.75 seconds.
-After reaching the configured drop range, it also waits for a recent
-`std_msgs/msg/Bool` on `/state/vehicle_stable`; false or missing/stale
-stability data keeps the vehicle stopped and prevents payload release. The
-stability publisher is a separate vehicle-state input and must be running for
-the mission to proceed to release.
+After reaching the configured drop range, it releases only while the target
+marker and its detection remain valid. The gripper-open command is held for
+two seconds; no separate vehicle-stability topic is required.
 
 Build and source the ROS workspace on the Jetson, then run these commands in
 separate sourced terminals. Replace the example bin width with its measured

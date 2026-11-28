@@ -47,14 +47,6 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         self.bb.register_key(
             key="bin_detection", access=py_trees.common.Access.WRITE
         )
-        self.bb.register_key(
-            key="vehicle_stable", access=py_trees.common.Access.WRITE
-        )
-        self.bb.register_key(
-            key="vehicle_stable_received_at",
-            access=py_trees.common.Access.WRITE
-        )
-
     def set_detection(self, x=0.01, y=0.01, z=1.0, age=0.0,
                       detected=True, marker_detected=True,
                       marker_label='X'):
@@ -73,11 +65,6 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         detection.yaw = 0.0
         detection.confidence = 0.9 if marker_detected else 0.0
         self.bb.bin_detection = detection
-        self.set_vehicle_stable(True)
-
-    def set_vehicle_stable(self, stable, age=0.0):
-        self.bb.vehicle_stable = stable
-        self.bb.vehicle_stable_received_at = self.now - age
 
     def tearDown(self):
         """Runs after every individual test case."""
@@ -246,7 +233,7 @@ class TestDropperTreeBehaviour(unittest.TestCase):
 
     def test_payload_release_is_one_shot(self):
         self.set_detection(z=0.35)
-        release_node = self.tree.root.children[0].children[6]
+        release_node = self.tree.root.children[0].children[5]
         release_node.release_hold_time = 0.0
 
         self.tree.tick()
@@ -255,19 +242,18 @@ class TestDropperTreeBehaviour(unittest.TestCase):
         self.assertEqual(self.gripper_history.count(True), 1)
         self.assertFalse(self.last_gripper.data)
 
-    def test_unstable_vehicle_holds_position_without_releasing(self):
+    def test_release_does_not_require_vehicle_stability_signal(self):
         self.set_detection(z=0.35)
-        self.set_vehicle_stable(False)
 
         self.tree.tick()
 
         self.assertEqual(self.root.status, py_trees.common.Status.RUNNING)
         self.assertEqual(self.last_cmd, Twist())
-        self.assertFalse(self.last_gripper.data)
+        self.assertTrue(self.last_gripper.data)
 
     def test_stale_pose_stops_an_active_release_pulse(self):
         self.set_detection(z=0.35)
-        release_node = self.tree.root.children[0].children[6]
+        release_node = self.tree.root.children[0].children[5]
         release_node.release_hold_time = 10.0
 
         self.tree.tick()
@@ -280,18 +266,17 @@ class TestDropperTreeBehaviour(unittest.TestCase):
 
         self.assertFalse(self.last_gripper.data)
 
-    def test_unstable_vehicle_stops_an_active_release_pulse(self):
+    def test_release_pulse_continues_without_vehicle_stability_signal(self):
         self.set_detection(z=0.35)
-        release_node = self.tree.root.children[0].children[6]
+        release_node = self.tree.root.children[0].children[5]
         release_node.release_hold_time = 10.0
 
         self.tree.tick()
         self.assertTrue(self.last_gripper.data)
 
-        self.set_vehicle_stable(False)
         self.tree.tick()
 
-        self.assertFalse(self.last_gripper.data)
+        self.assertTrue(self.last_gripper.data)
 
     def test_search_expands_its_square_after_two_legs(self):
         self.set_detection(detected=False, marker_detected=False)
