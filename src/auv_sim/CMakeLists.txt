@@ -23,6 +23,10 @@ if(BUILD_TESTING)
 endif()
 
 install(DIRECTORY launch worlds DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS src/sim_detector.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS
+  src/sim_detector.py
+  src/torpedo_sim_driver.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 ament_package()

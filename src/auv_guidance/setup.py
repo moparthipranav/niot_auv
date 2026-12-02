@@ -1,0 +1,16 @@
+from setuptools import setup
+
+setup(
+    name="auv_guidance",
+    version="0.1.0",
+    py_modules=["guidance_servo_server"],
+    data_files=[
+        ("share/ament_index/resource_index/packages", ["resource/auv_guidance"]),
+        ("share/auv_guidance", ["package.xml"]),
+    ],
+    install_requires=["setuptools"],
+    zip_safe=True,
+    entry_points={"console_scripts": [
+        "guidance_servo_server = guidance_servo_server:main",
+    ]},
+)

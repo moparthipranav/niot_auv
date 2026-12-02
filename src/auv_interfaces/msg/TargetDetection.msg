@@ -1,0 +1,8 @@
+string class_name
+float32 confidence
+float32 center_u_px
+float32 center_v_px
+float32 err_u_px
+float32 err_v_px
+float32 area_px
+geometry_msgs/Vector3 relative_offset_body

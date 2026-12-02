@@ -1,5 +1,4 @@
 import rclpy
-from rclpy.qos import qos_profile_system_default
 import py_trees
 import py_trees_ros
 from std_msgs.msg import Bool, Float32MultiArray, String
@@ -51,8 +50,16 @@ class TorpedoMissionNode(rclpy.node.Node):
         self.task_completed_pub = self.create_publisher(
             String, '/mission/task_completed', 10
         )
+        self.blackboard = py_trees.blackboard.Client(name='TorpedoMissionNode')
+        self.blackboard.register_key(
+            key='torpedo_found', access=py_trees.common.Access.WRITE
+        )
+        self.blackboard.register_key(
+            key='torpedo_pose', access=py_trees.common.Access.WRITE
+        )
         self.active_task = 'idle'
         self.task_active = False
+        self.task_finished = False
 
         # Build Behavior Tree
         tree_root = create_torpedo_tree(self.cmd_pub, self.fire_pub)
@@ -61,23 +68,17 @@ class TorpedoMissionNode(rclpy.node.Node):
             unicode_tree_debug=True
         )
 
-        # Blackboard Subscribers
-        self.bb_torpedo_found = py_trees_ros.subscribers.ToBlackboard(
-            name="SubTorpedoFound",
-            topic_name="/vision/torpedo_found",
-            topic_type=Bool,
-            qos_profile=qos_profile_system_default,
-            blackboard_variables={"torpedo_found": None},
-            clearing_policy=py_trees.common.ClearingPolicy.NEVER
+        self.torpedo_found_subscription = self.create_subscription(
+            Bool,
+            '/vision/torpedo_found',
+            self.torpedo_found_callback,
+            10,
         )
-
-        self.bb_torpedo_pose = py_trees_ros.subscribers.ToBlackboard(
-            name="SubTorpedoPose",
-            topic_name="/vision/torpedo_pose",
-            topic_type=Float32MultiArray,
-            qos_profile=qos_profile_system_default,
-            blackboard_variables={"torpedo_pose": None},
-            clearing_policy=py_trees.common.ClearingPolicy.NEVER
+        self.torpedo_pose_subscription = self.create_subscription(
+            Float32MultiArray,
+            '/vision/torpedo_pose',
+            self.torpedo_pose_callback,
+            10,
         )
 
         self.active_task_subscription = self.create_subscription(
@@ -92,15 +93,27 @@ class TorpedoMissionNode(rclpy.node.Node):
                 self.tree.root.stop(Status.INVALID)
                 self.task_active = False
                 self.fire_pub.publish(Bool(data=False))
+            self.task_finished = False
+            return
+
+        if self.task_finished:
             return
 
         self.task_active = True
         self.tree.tick()
         if self.tree.root.status == Status.SUCCESS:
             self.task_completed_pub.publish(String(data='torpedo'))
+            self.task_finished = True
+            self.task_active = False
 
     def active_task_callback(self, message):
         self.active_task = message.data.strip().lower()
+
+    def torpedo_found_callback(self, message):
+        self.blackboard.torpedo_found = message
+
+    def torpedo_pose_callback(self, message):
+        self.blackboard.torpedo_pose = message
 
 
 def main(args=None):

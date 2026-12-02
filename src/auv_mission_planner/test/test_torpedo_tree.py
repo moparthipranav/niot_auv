@@ -2,7 +2,10 @@ import unittest
 import py_trees
 from std_msgs.msg import Bool, Float32MultiArray
 from geometry_msgs.msg import Twist
-from auv_mission_planner.torpedo_tree_node import create_torpedo_tree
+from auv_mission_planner.torpedo_tree_node import (
+    TorpedoMissionNode,
+    create_torpedo_tree,
+)
 
 class TestTorpedoTreeBehaviour(unittest.TestCase):
 
@@ -53,7 +56,7 @@ class TestTorpedoTreeBehaviour(unittest.TestCase):
     def test_centering_yaw_when_horizontal_offset_large(self):
         """Test: When cutout is off-center (|x| > 0.04 deadband), vehicle commands yaw correction."""
         self.bb.torpedo_found = Bool(data=True)
-        self.bb.torpedo_pose = Float32MultiArray(data=[0 .3, 0.0, 2.0])
+        self.bb.torpedo_pose = Float32MultiArray(data=[0.3, 0.0, 2.0])
 
         self.tree.tick()
 
@@ -106,6 +109,37 @@ class TestTorpedoTreeBehaviour(unittest.TestCase):
         self.tree.tick()
 
         self.assertEqual(search_node.status, py_trees.common.Status.FAILURE)
+
+    def test_completed_mission_is_not_ticked_or_published_again(self):
+        class MissionPublisher:
+            def __init__(self):
+                self.messages = []
+
+            def publish(self, message):
+                self.messages.append(message)
+
+        class CompletedTree:
+            def __init__(self):
+                self.root = type(
+                    'Root', (), {'status': py_trees.common.Status.SUCCESS}
+                )()
+                self.tick_count = 0
+
+            def tick(self):
+                self.tick_count += 1
+
+        node = TorpedoMissionNode.__new__(TorpedoMissionNode)
+        node.active_task = 'torpedo'
+        node.task_active = False
+        node.task_finished = False
+        node.tree = CompletedTree()
+        node.task_completed_pub = MissionPublisher()
+
+        node.tick_tree()
+        node.tick_tree()
+
+        self.assertEqual(node.tree.tick_count, 1)
+        self.assertEqual(len(node.task_completed_pub.messages), 1)
 
 if __name__ == '__main__':
     unittest.main()

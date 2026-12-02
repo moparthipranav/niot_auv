@@ -1,0 +1,19 @@
+# Goal
+string mode
+geometry_msgs/PoseStamped target_pose
+string target_class
+float32 timeout_sec
+float32 pos_tolerance
+float32 yaw_tolerance
+---
+# Result
+bool success
+string outcome_code
+float32 final_pos_error
+float32 final_yaw_error
+---
+# Feedback
+float32 position_error
+float32 yaw_error
+float32 elapsed_sec
+bool target_visible

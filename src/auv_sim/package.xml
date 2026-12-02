@@ -11,6 +11,7 @@
 
   <depend>ros_gz_sim</depend>
   <depend>ros_gz_bridge</depend>
+  <exec_depend>auv_vision</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

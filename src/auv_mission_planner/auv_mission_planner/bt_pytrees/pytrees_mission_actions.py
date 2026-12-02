@@ -1,0 +1,142 @@
+import math
+from geometry_msgs.msg import PoseStamped
+from rclpy.node import Node
+from py_trees.common import Status
+
+from auv_interfaces.actions import ExecuteGuidance, ExecutePayload
+from .pytrees_action_leaf import RosActionLeaf
+
+def _make_pose_stamped(node: Node, wp: dict, frame_id: str = "map") -> PoseStamped:
+    yaw_rad = math.radians(float(wp.get("yaw_deg", 0.0)))
+    msg = PoseStamped()
+    msg.header.frame_id = frame_id
+    msg.header.stamp = node.get_clock().now().to_msg()
+    msg.pose.position.x = float(wp["x"])
+    msg.pose.position.y = float(wp["y"])
+    msg.pose.position.z = float(wp["z"])
+    msg.pose.orientation.z = math.sin(yaw_rad * 0.5)
+    msg.pose.orientation.w = math.cos(yaw_rad * 0.5)
+
+    return msg
+
+def _guidance_result(result_msg) -> Status:
+    if result_msg.success and result_msg.outcome_code == "REACHED":
+        return Status.SUCCESS
+    return Status.FAILURE
+
+def make_transit_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "TRANSIT_POSE"
+        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_class = obj.get("target_class", "") # Check this for orange path following
+        goal.timeout_sec = float(obj.get("timeout_sec"))
+        goal.pos_tolerance = float(obj.get("pos_tolerance_m", obj.get("pos_tolerance", 0.35)))
+        goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
+        return goal
+
+    return RosActionLeaf("TransitToPose", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+
+def make_search_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        s_cfg = obj.get("search", {})
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "SEARCH_SWEEP"
+        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_class = obj.get("target_class", "")
+        goal.timeout_sec = float(s_cfg.get("timeout_sec", obj.get("timeout_sec", 30.0)))
+        goal.pos_tolerance = float(s_cfg.get("radius_m", obj.get("pos_tolerance_m", 2.0)))
+        goal.yaw_tolerance = math.radians(15.0)
+        return goal
+
+    return RosActionLeaf("SearchForTarget", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+
+def make_servo_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b:dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        v_cfg = obj.get("servo", {})
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "VISUAL_SERVO"
+        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_class = obj["target_class"]
+        goal.timeout_sec = float(v_cfg.get("timeout_sec"))
+        goal.pos_tolerance = float(v_cfg.get("pixel_err_tol_px", 20.0))
+        goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
+        return goal
+
+    return RosActionLeaf("ServoAlignTarget", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+
+def make_payload_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecutePayload.Goal:
+        obj = b["current_objective"]
+        p_cfg = obj.get("payload", {})
+        goal = ExecutePayload.Goal()
+        goal.action_type = p_cfg.get("action_type")
+        goal.hold_timeout_sec = float(p_cfg.get("hold_timeout_sec"))
+        return goal
+
+    def handle_result(result_msg) -> Status:
+        return Status.SUCCESS if result_msg.success else Status.FAILURE
+
+    return RosActionLeaf("ExecutePayload", node, "/payload/execute", ExecutePayload, bb, build_goal, handle_result, pre_tick_fn)
+
+def make_pass_gate_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        g_cfg = obj.get("gate_pass", {})
+        servo_cfg = obj.get("servo", {})
+        # Encode clearance_dist_m in pos_tolerance and pass_timeout_sec in timeout_sec
+        # when guidance_servo_server runs PASS_GATE, or use gate_pass fields cleanly.
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "PASS_GATE"
+        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_class = obj.get("target_class", "l_gate")
+        goal.timeout_sec = float(obj.get("timeout_sec", 40.0))
+        goal.pos_tolerance = float(servo_cfg.get("pixel_err_tol_px", 22.0))
+        goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 8.0)))
+        # Keep gate_pass distance/surge accessible on blackboard or action goal as needed
+        b["active_gate_pass"] = {
+            "clearance_dist_m": float(g_cfg.get("clearance_dist_m", 1.8)),
+            "pass_surge_mps": float(g_cfg.get("pass_surge_mps", 0.45)),
+            "pass_timeout_sec": float(g_cfg.get("pass_timeout_sec", 8.0)),
+        }
+        return goal
+
+    return RosActionLeaf(
+        "PassGate",
+        node,
+        "/guidance/execute",
+        ExecuteGuidance,
+        bb,
+        build_goal,
+        _guidance_result,
+        pre_tick_fn,
+    )
+
+
+def make_surface_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        mission = b.get("mission_config", {})
+        surface_depth = float(mission.get("surface_depth_m", 0.05))
+        waypoint = {"x": 10.0, "y": 24.0, "z": surface_depth, "yaw_deg": 0.0}
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "SURFACE_OCTAGON"
+        goal.target_pose = _make_pose_stamped(node, waypoint)
+        goal.target_class = ""
+        goal.timeout_sec = 120.0
+        goal.pos_tolerance = 0.5
+        goal.yaw_tolerance = math.radians(10.0)
+        return goal
+
+    return RosActionLeaf(
+        "SurfaceOctagon",
+        node,
+        "/guidance/execute",
+        ExecuteGuidance,
+        bb,
+        build_goal,
+        _guidance_result,
+        pre_tick_fn,
+    )

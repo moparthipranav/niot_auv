@@ -35,6 +35,48 @@ The launch defaults to `active_task:=buoy`, `select_source:=buoy`, and
 no separate mission-start command is needed. The simulated detector publishes
 vision detections from the Gazebo camera.
 
+## Torpedo heart-cutout test
+
+Build and source the workspace, then run the torpedo-specific Gazebo test:
+
+```bash
+colcon build --symlink-install --packages-up-to auv_sim auv_mission_planner
+source install/setup.bash
+ros2 launch auv_sim torpedo_heart_test.launch.py
+```
+
+The AUV starts 0.65 m to the side of the cutout centerline and faces away from
+the target, so the camera initially cannot see it. The behavior tree responds
+with its in-place yaw sweep (`0.25 rad/s`); it should acquire the cutout when
+the camera turns toward it. The sweep has a 25-second timeout before it
+reports failure and retries.
+
+The Gazebo front-camera sensor publishes rendered images, which
+`ros_gz_bridge` forwards to `/camera/image_raw`. The `auv_vision`
+`torpedo_detection` node detects the red panel and publishes the measured
+target center and estimated range; no vision pose is injected. The torpedo is
+positioned relative to the AUV and held by Gazebo's detachable-joint system.
+The fire trigger detaches and launches it through the heart aperture. This
+exercises the simulated camera, classical CV pipeline, and projectile mount,
+but not a physical camera, YOLO detector, or Pi launcher hardware.
+
+The simulation runs without a hardware serial connection. For the real AUV,
+calibrate `target_width_m` and `horizontal_fov` to the cutout and camera before
+relying on the estimated range.
+
+Inspect the trigger and selected commands with:
+
+```bash
+ros2 topic echo /actuators/torpedo_fire
+ros2 topic echo /control/selected_command_vel
+ros2 topic echo /control/status
+ros2 topic echo /vision/torpedo_pose
+ros2 topic hz /camera/image_raw
+ros2 topic echo /torpedo/detach
+```
+
+View the annotated camera frames on `/vision/torpedo/debug_image`.
+
 ## Follow the command flow
 
 Open a separately sourced terminal for each check. These topics show the

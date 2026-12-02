@@ -1,0 +1,452 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="torpedo_heart_test">
+    <physics name="fast_step" type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <gravity>0 0 0</gravity>
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <scene>
+      <ambient>0.5 0.5 0.5 1</ambient>
+      <background>0.04 0.08 0.12 1</background>
+    </scene>
+    <light type="directional" name="test_light">
+      <pose>0 0 4 0 0 0</pose>
+      <direction>-0.2 0.1 -1</direction>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+    </light>
+
+    <model name="auv">
+      <pose>1.4 -0.65 0 0 0 -2.4</pose>
+      <link name="base">
+        <inertial>
+          <mass>10</mass>
+          <inertia><ixx>1</ixx><iyy>1</iyy><izz>1</izz></inertia>
+        </inertial>
+        <collision name="hull_collision">
+          <geometry><box><size>0.55 0.38 0.22</size></box></geometry>
+        </collision>
+        <visual name="hull">
+          <geometry><box><size>0.55 0.38 0.22</size></box></geometry>
+          <material>
+            <ambient>0.05 0.2 0.8 1</ambient>
+            <diffuse>0.05 0.2 0.8 1</diffuse>
+          </material>
+        </visual>
+        <visual name="launcher">
+          <pose>0.34 0 0 0 0 0</pose>
+          <geometry><cylinder><radius>0.08</radius><length>0.3</length></cylinder></geometry>
+          <material>
+            <ambient>0.15 0.15 0.15 1</ambient>
+            <diffuse>0.15 0.15 0.15 1</diffuse>
+          </material>
+        </visual>
+        <sensor name="front_camera" type="camera">
+          <pose>0.31 0 0 0 0 0</pose>
+          <always_on>true</always_on>
+          <update_rate>15</update_rate>
+          <topic>camera/image</topic>
+          <camera>
+            <horizontal_fov>1.8</horizontal_fov>
+            <image><width>640</width><height>480</height></image>
+            <clip><near>0.1</near><far>20</far></clip>
+          </camera>
+        </sensor>
+      </link>
+      <plugin filename="gz-sim-velocity-control-system"
+              name="gz::sim::systems::VelocityControl"/>
+      <plugin filename="gz-sim-detachable-joint-system"
+              name="gz::sim::systems::DetachableJoint">
+        <parent_link>base</parent_link>
+        <child_model>torpedo_projectile</child_model>
+        <child_link>body</child_link>
+        <detach_topic>/torpedo/detach</detach_topic>
+        <attach_topic>/torpedo/attach</attach_topic>
+      </plugin>
+    </model>
+
+    <model name="heart_target">
+      <static>true</static>
+      <pose>4 0 0 0 0 0</pose>
+      <link name="panel">
+        <collision name="panel_00_00_collision">
+          <pose>0 0.0000 -0.6750 0 0 0</pose>
+          <geometry><box><size>0.12 1.8000 0.1500</size></box></geometry>
+        </collision>
+        <visual name="panel_00_00_visual">
+          <pose>0 0.0000 -0.6750 0 0 0</pose>
+          <geometry><box><size>0.12 1.8000 0.1500</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_01_00_collision">
+          <pose>0 -0.4900 -0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.8200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_01_00_visual">
+          <pose>0 -0.4900 -0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.8200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_01_01_collision">
+          <pose>0 0.4900 -0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.8200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_01_01_visual">
+          <pose>0 0.4900 -0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.8200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_02_00_collision">
+          <pose>0 -0.5400 -0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.7200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_02_00_visual">
+          <pose>0 -0.5400 -0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.7200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_02_01_collision">
+          <pose>0 0.5400 -0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.7200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_02_01_visual">
+          <pose>0 0.5400 -0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.7200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_03_00_collision">
+          <pose>0 -0.5900 -0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.6200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_03_00_visual">
+          <pose>0 -0.5900 -0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.6200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_03_01_collision">
+          <pose>0 0.5900 -0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.6200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_03_01_visual">
+          <pose>0 0.5900 -0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.6200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_04_00_collision">
+          <pose>0 -0.6400 -0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_04_00_visual">
+          <pose>0 -0.6400 -0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_04_01_collision">
+          <pose>0 0.6400 -0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_04_01_visual">
+          <pose>0 0.6400 -0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_05_00_collision">
+          <pose>0 -0.6900 -0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.4200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_05_00_visual">
+          <pose>0 -0.6900 -0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.4200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_05_01_collision">
+          <pose>0 0.6900 -0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.4200 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_05_01_visual">
+          <pose>0 0.6900 -0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.4200 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_06_00_collision">
+          <pose>0 -0.7250 -0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3500 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_06_00_visual">
+          <pose>0 -0.7250 -0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3500 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_06_01_collision">
+          <pose>0 0.7250 -0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3500 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_06_01_visual">
+          <pose>0 0.7250 -0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3500 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_07_00_collision">
+          <pose>0 -0.7500 0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_07_00_visual">
+          <pose>0 -0.7500 0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_07_01_collision">
+          <pose>0 0.7500 0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_07_01_visual">
+          <pose>0 0.7500 0.0500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_08_00_collision">
+          <pose>0 -0.7600 0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_08_00_visual">
+          <pose>0 -0.7600 0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_08_01_collision">
+          <pose>0 0.7600 0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_08_01_visual">
+          <pose>0 0.7600 0.1500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_09_00_collision">
+          <pose>0 -0.7500 0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_09_00_visual">
+          <pose>0 -0.7500 0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_09_01_collision">
+          <pose>0 0.7500 0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_09_01_visual">
+          <pose>0 0.7500 0.2500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_10_00_collision">
+          <pose>0 -0.8300 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.1400 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_10_00_visual">
+          <pose>0 -0.8300 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.1400 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_10_01_collision">
+          <pose>0 0.0000 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2400 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_10_01_visual">
+          <pose>0 0.0000 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2400 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_10_02_collision">
+          <pose>0 0.8300 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.1400 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_10_02_visual">
+          <pose>0 0.8300 0.3500 0 0 0</pose>
+          <geometry><box><size>0.12 0.1400 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_11_00_collision">
+          <pose>0 -0.7700 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2600 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_11_00_visual">
+          <pose>0 -0.7700 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2600 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_11_01_collision">
+          <pose>0 0.0000 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3600 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_11_01_visual">
+          <pose>0 0.0000 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.3600 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_11_02_collision">
+          <pose>0 0.7700 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2600 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_11_02_visual">
+          <pose>0 0.7700 0.4500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2600 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_12_00_collision">
+          <pose>0 -0.6500 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_12_00_visual">
+          <pose>0 -0.6500 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_12_01_collision">
+          <pose>0 0.0000 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_12_01_visual">
+          <pose>0 0.0000 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.2800 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_12_02_collision">
+          <pose>0 0.6500 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5000 0.1000</size></box></geometry>
+        </collision>
+        <visual name="panel_12_02_visual">
+          <pose>0 0.6500 0.5500 0 0 0</pose>
+          <geometry><box><size>0.12 0.5000 0.1000</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+        <collision name="panel_13_00_collision">
+          <pose>0 0.0000 0.6750 0 0 0</pose>
+          <geometry><box><size>0.12 1.8000 0.1500</size></box></geometry>
+        </collision>
+        <visual name="panel_13_00_visual">
+          <pose>0 0.0000 0.6750 0 0 0</pose>
+          <geometry><box><size>0.12 1.8000 0.1500</size></box></geometry>
+          <material>
+            <ambient>0.85 0.08 0.04 1</ambient>
+            <diffuse>0.85 0.08 0.04 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="torpedo_projectile">
+      <pose relative_to="auv">0.55 0 0 0 0 0</pose>
+      <link name="body">
+        <inertial>
+          <mass>0.2</mass>
+          <inertia><ixx>0.0005</ixx><iyy>0.0005</iyy><izz>0.0005</izz></inertia>
+        </inertial>
+        <collision name="projectile_collision">
+          <pose>0 0 0 0 1.570796 0</pose>
+          <geometry><cylinder><radius>0.055</radius><length>0.18</length></cylinder></geometry>
+        </collision>
+        <visual name="projectile_visual">
+          <pose>0 0 0 0 1.570796 0</pose>
+          <geometry><cylinder><radius>0.055</radius><length>0.18</length></cylinder></geometry>
+          <material>
+            <ambient>0.95 0.7 0.05 1</ambient>
+            <diffuse>0.95 0.7 0.05 1</diffuse>
+          </material>
+        </visual>
+      </link>
+      <plugin filename="gz-sim-velocity-control-system" name="gz::sim::systems::VelocityControl"/>
+    </model>
+  </world>
+</sdf>

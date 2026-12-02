@@ -1,0 +1,11 @@
+# Goal
+string action_type
+float32 hold_timeout_sec
+---
+# Result
+bool success
+string status_msg
+---
+# Feedback
+string phase
+float32 elapsed_sec

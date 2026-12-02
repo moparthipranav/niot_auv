@@ -1,0 +1,398 @@
+# auv_guidance/guidance_servo_server.py
+import math
+import time
+from typing import Optional, Tuple
+
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry
+import rclpy
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+
+from auv_interfaces.actions import ExecuteGuidance
+from auv_interfaces.msg import MotionSetpoint, TargetDetection, TargetDetectionArray
+
+
+def _clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
+def _normalize_angle(rad: float) -> float:
+    while rad > math.pi:
+        rad -= 2.0 * math.pi
+    while rad < -math.pi:
+        rad += 2.0 * math.pi
+    return rad
+
+
+def _yaw_from_quaternion(q) -> float:
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+class GuidanceServoServer(Node):
+    def __init__(self) -> None:
+        super().__init__("guidance_servo_server")
+
+        # Declare parameters matching mission_config.yaml
+        self.declare_parameter("loop_rate_hz", 30.0)
+        self.declare_parameter("vision_coast_timeout_sec", 0.5)
+        self.declare_parameter("min_detection_confidence", 0.55)
+        self.declare_parameter("default_cruise_depth_m", 1.0)
+        self.declare_parameter("servo_hold_duration_sec", 0.8)
+        self.declare_parameter("gate_clearance_dist_m", 1.8)
+        self.declare_parameter("gate_pass_surge_mps", 0.45)
+        self.declare_parameter("gate_pass_timeout_sec", 8.0)
+
+        self.declare_parameter("velocity_limits.max_surge_mps", 0.80)
+        self.declare_parameter("velocity_limits.max_sway_mps", 0.40)
+        self.declare_parameter("velocity_limits.max_yaw_rate_dps", 25.0)
+        self.declare_parameter("velocity_limits.max_vertical_speed_mps", 0.25)
+
+        self.declare_parameter("servo_gains.kp_yaw_from_u", 0.04)
+        self.declare_parameter("servo_gains.kp_sway_from_u", 0.0015)
+        self.declare_parameter("servo_gains.kp_surge_from_area_err", 0.0002)
+        self.declare_parameter("servo_gains.desired_target_area_px", 18000.0)
+
+        self._loop_rate = float(self.get_parameter("loop_rate_hz").value)
+        self._coast_timeout = float(self.get_parameter("vision_coast_timeout_sec").value)
+        self._min_conf = float(self.get_parameter("min_detection_confidence").value)
+        self._default_depth = float(self.get_parameter("default_cruise_depth_m").value)
+        self._servo_hold_sec = float(self.get_parameter("servo_hold_duration_sec").value)
+        self._gate_clear_dist = float(self.get_parameter("gate_clearance_dist_m").value)
+        self._gate_surge = float(self.get_parameter("gate_pass_surge_mps").value)
+        self._gate_pass_timeout = float(self.get_parameter("gate_pass_timeout_sec").value)
+
+        self._max_surge = float(self.get_parameter("velocity_limits.max_surge_mps").value)
+        self._max_sway = float(self.get_parameter("velocity_limits.max_sway_mps").value)
+        self._max_yaw_rate = math.radians(float(self.get_parameter("velocity_limits.max_yaw_rate_dps").value))
+        self._max_vz = float(self.get_parameter("velocity_limits.max_vertical_speed_mps").value)
+
+        self._kp_yaw_u = float(self.get_parameter("servo_gains.kp_yaw_from_u").value)
+        self._kp_sway_u = float(self.get_parameter("servo_gains.kp_sway_from_u").value)
+        self._kp_surge_area = float(self.get_parameter("servo_gains.kp_surge_from_area_err").value)
+        self._desired_area = float(self.get_parameter("servo_gains.desired_target_area_px").value)
+
+        self._cb_group = ReentrantCallbackGroup()
+        self._latest_odom: Optional[Odometry] = None
+        self._last_odom_mono: Optional[float] = None
+        self._latest_vision: Optional[TargetDetectionArray] = None
+        self._last_vision_mono: Optional[float] = None
+
+        self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10, callback_group=self._cb_group)
+        self.create_subscription(
+            TargetDetectionArray, "/vision/targets", self._vision_cb, 10, callback_group=self._cb_group
+        )
+        self._setpoint_pub = self.create_publisher(MotionSetpoint, "/guidance/setpoint", 10)
+
+        self._action_server = ActionServer(
+            self,
+            ExecuteGuidance,
+            "/guidance/execute",
+            execute_callback=self._execute_cb,
+            goal_callback=self._goal_cb,
+            cancel_callback=self._cancel_cb,
+            callback_group=self._cb_group,
+        )
+
+    def _odom_cb(self, msg: Odometry) -> None:
+        self._latest_odom = msg
+        self._last_odom_mono = time.monotonic()
+
+    def _vision_cb(self, msg: TargetDetectionArray) -> None:
+        self._latest_vision = msg
+        self._last_vision_mono = time.monotonic()
+
+    def _goal_cb(self, goal_request: ExecuteGuidance.Goal) -> GoalResponse:
+        valid_modes = {"TRANSIT_POSE", "SEARCH_SWEEP", "VISUAL_SERVO", "PASS_GATE", "SURFACE_OCTAGON"}
+        if goal_request.mode not in valid_modes:
+            self.get_logger().warn(f"Rejected unknown guidance mode: {goal_request.mode}")
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def _cancel_cb(self, goal_handle) -> CancelResponse:
+        self.get_logger().info("Canceling active ExecuteGuidance goal")
+        return CancelResponse.ACCEPT
+
+    def _get_current_pose(self) -> Optional[Tuple[float, float, float, float]]:
+        if self._latest_odom is None or self._last_odom_mono is None:
+            return None
+        if (time.monotonic() - self._last_odom_mono) > 0.5:
+            return None
+        p = self._latest_odom.pose.pose.position
+        yaw = _yaw_from_quaternion(self._latest_odom.pose.pose.orientation)
+        return float(p.x), float(p.y), float(p.z), float(yaw)
+
+    def _find_best_detection(self, target_class: str) -> Optional[TargetDetection]:
+        if self._latest_vision is None or self._last_vision_mono is None:
+            return None
+        if (time.monotonic() - self._last_vision_mono) > 0.5:
+            return None
+        best: Optional[TargetDetection] = None
+        for det in self._latest_vision.detections:
+            if det.class_name == target_class and det.confidence >= self._min_conf:
+                if best is None or det.confidence > best.confidence:
+                    best = det
+        return best
+
+    def _publish_setpoint(
+        self,
+        mode: str,
+        vx: float = 0.0,
+        vy: float = 0.0,
+        z_des: float = 1.0,
+        yaw_des: float = 0.0,
+        yaw_rate_des: float = 0.0,
+        valid: bool = True,
+    ) -> None:
+        msg = MotionSetpoint()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.valid = valid
+        msg.mode = mode
+        msg.vx_des = _clamp(vx, -self._max_surge, self._max_surge)
+        msg.vy_des = _clamp(vy, -self._max_sway, self._max_sway)
+        msg.z_des = float(z_des)
+        msg.yaw_des = _normalize_angle(float(yaw_des))
+        msg.yaw_rate_des = _clamp(yaw_rate_des, -self._max_yaw_rate, self._max_yaw_rate)
+        self._setpoint_pub.publish(msg)
+
+    def _compute_servo_commands(
+        self, det: TargetDetection, z_des: float, yaw_cur: float, surge_scale: float = 1.0
+    ) -> Tuple[float, float, float, float]:
+        # Note: verify sign convention of err_u_px against camera frame before pool actuation
+        err_u = float(det.err_u_px)
+        area = max(float(det.area_px), 1.0)
+        area_err = self._desired_area - area
+
+        yaw_rate = _clamp(-self._kp_yaw_u * err_u, -self._max_yaw_rate, self._max_yaw_rate)
+        vy = _clamp(-self._kp_sway_u * err_u, -self._max_sway, self._max_sway)
+        vx = _clamp(self._kp_surge_area * area_err * surge_scale, 0.0, self._max_surge * surge_scale)
+
+        # Reduce forward surge when target is far off-center to keep it inside FOV
+        if abs(err_u) > 120.0:
+            vx *= 0.4
+
+        yaw_des = _normalize_angle(yaw_cur + yaw_rate * (1.0 / max(self._loop_rate, 1.0)))
+        return vx, vy, z_des, yaw_des, yaw_rate
+
+    def _execute_cb(self, goal_handle) -> ExecuteGuidance.Result:
+        goal = goal_handle.request
+        mode = goal.mode
+        target_pose: PoseStamped = goal.target_pose
+        tx = float(target_pose.pose.position.x)
+        ty = float(target_pose.pose.position.y)
+        tz = float(target_pose.pose.position.z) if target_pose.pose.position.z > 0.0 else self._default_depth
+        tyaw = _yaw_from_quaternion(target_pose.pose.orientation)
+        timeout_sec = float(goal.timeout_sec) if goal.timeout_sec > 0.0 else 30.0
+        pos_tol = float(goal.pos_tolerance) if goal.pos_tolerance > 0.0 else 0.35
+        yaw_tol = float(goal.yaw_tolerance) if goal.yaw_tolerance > 0.0 else math.radians(10.0)
+
+        start_mono = time.monotonic()
+        last_seen_mono: Optional[float] = None
+        last_det: Optional[TargetDetection] = None
+        aligned_since_mono: Optional[float] = None
+        gate_pass_start_mono: Optional[float] = None
+        gate_entry_xy: Optional[Tuple[float, float]] = None
+        gate_locked_yaw: Optional[float] = None
+        gate_stage = "ALIGN"
+
+        rate = self.create_rate(max(self._loop_rate, 1.0))
+
+        try:
+            while rclpy.ok():
+                if goal_handle.is_cancel_requested:
+                    self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
+                    goal_handle.canceled()
+                    res = ExecuteGuidance.Result()
+                    res.success = False
+                    res.outcome_code = "CANCELED"
+                    return res
+
+                now = time.monotonic()
+                elapsed = now - start_mono
+                if elapsed > timeout_sec:
+                    self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
+                    res = ExecuteGuidance.Result()
+                    res.success = False
+                    res.outcome_code = "TIMEOUT"
+                    return res
+
+                pose = self._get_current_pose()
+                if pose is None:
+                    self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=False)
+                    rate.sleep()
+                    continue
+
+                x, y, z, yaw = pose
+                dx = tx - x
+                dy = ty - y
+                dist_xy = math.hypot(dx, dy)
+                yaw_err = _normalize_angle(tyaw - yaw)
+
+                det = self._find_best_detection(goal.target_class) if goal.target_class else None
+                target_visible = det is not None
+                if det is not None:
+                    last_det = det
+                    last_seen_mono = now
+
+                feedback = ExecuteGuidance.Feedback()
+                feedback.position_error = float(dist_xy)
+                feedback.yaw_error = float(abs(yaw_err))
+                feedback.elapsed_sec = float(elapsed)
+                feedback.target_visible = bool(target_visible)
+
+                if mode in ("TRANSIT_POSE", "SURFACE_OCTAGON"):
+                    heading_to_goal = math.atan2(dy, dx)
+                    yaw_to_goal_err = _normalize_angle(heading_to_goal - yaw)
+                    # Blend toward goal heading when far, then align to target yaw near goal
+                    desired_yaw = heading_to_goal if dist_xy > pos_tol * 1.5 else tyaw
+                    yaw_rate = _clamp(1.2 * _normalize_angle(desired_yaw - yaw), -self._max_yaw_rate, self._max_yaw_rate)
+                    align_factor = max(0.0, math.cos(yaw_to_goal_err))
+                    vx = _clamp(0.7 * dist_xy * align_factor, 0.0, self._max_surge * 0.75)
+                    z_cmd = _clamp(tz, z - self._max_vz * 0.5, z + self._max_vz * 0.5) if mode != "SURFACE_OCTAGON" else tz
+
+                    self._publish_setpoint(mode, vx=vx, vy=0.0, z_des=z_cmd, yaw_des=desired_yaw, yaw_rate_des=yaw_rate)
+                    goal_handle.publish_feedback(feedback)
+
+                    if dist_xy <= pos_tol and abs(yaw_err) <= yaw_tol:
+                        res = ExecuteGuidance.Result()
+                        res.success = True
+                        res.outcome_code = "REACHED"
+                        res.final_pos_error = float(dist_xy)
+                        res.final_yaw_error = float(abs(yaw_err))
+                        goal_handle.succeed()
+                        return res
+
+                elif mode == "SEARCH_SWEEP":
+                    if target_visible:
+                        self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
+                        res = ExecuteGuidance.Result()
+                        res.success = True
+                        res.outcome_code = "REACHED"
+                        res.final_pos_error = float(dist_xy)
+                        res.final_yaw_error = float(abs(yaw_err))
+                        goal_handle.succeed()
+                        return res
+
+                    # Gentle sweep around current/configured heading while keeping bounded surge
+                    sweep_yaw = _normalize_angle(tyaw + math.radians(25.0) * math.sin(1.2 * elapsed))
+                    yaw_rate = _clamp(1.0 * _normalize_angle(sweep_yaw - yaw), -self._max_yaw_rate * 0.6, self._max_yaw_rate * 0.6)
+                    vx = 0.25 if dist_xy < pos_tol else 0.35
+                    self._publish_setpoint(mode, vx=vx, vy=0.0, z_des=tz, yaw_des=sweep_yaw, yaw_rate_des=yaw_rate)
+                    goal_handle.publish_feedback(feedback)
+
+                elif mode == "VISUAL_SERVO":
+                    active_det = det
+                    if active_det is None and last_det is not None and last_seen_mono is not None:
+                        if (now - last_seen_mono) <= self._coast_timeout:
+                            active_det = last_det
+
+                    if active_det is None:
+                        self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
+                        goal_handle.publish_feedback(feedback)
+                        if last_seen_mono is None or (now - last_seen_mono) > self._coast_timeout:
+                            res = ExecuteGuidance.Result()
+                            res.success = False
+                            res.outcome_code = "TARGET_LOST"
+                            return res
+                    else:
+                        vx, vy, z_cmd, yaw_des, yaw_rate = self._compute_servo_commands(
+                            active_det, tz, yaw, surge_scale=0.6
+                        )
+                        self._publish_setpoint(mode, vx=vx, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
+
+                        px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
+                        area_ok = abs(self._desired_area - float(active_det.area_px)) <= (0.25 * self._desired_area)
+                        if px_err <= pos_tol and area_ok:
+                            if aligned_since_mono is None:
+                                aligned_since_mono = now
+                            elif (now - aligned_since_mono) >= self._servo_hold_sec:
+                                self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
+                                res = ExecuteGuidance.Result()
+                                res.success = True
+                                res.outcome_code = "REACHED"
+                                res.final_pos_error = float(px_err)
+                                res.final_yaw_error = float(abs(yaw_err))
+                                goal_handle.succeed()
+                                return res
+                        else:
+                            aligned_since_mono = None
+
+                        feedback.position_error = float(px_err)
+                        feedback.target_visible = True
+                        goal_handle.publish_feedback(feedback)
+
+                elif mode == "PASS_GATE":
+                    if gate_stage == "ALIGN":
+                        active_det = det
+                        if active_det is None and last_det is not None and last_seen_mono is not None:
+                            if (now - last_seen_mono) <= self._coast_timeout:
+                                active_det = last_det
+
+                        if active_det is None:
+                            # If never seen yet, steer toward gate waypoint; if lost after seeing, report TARGET_LOST
+                            if last_seen_mono is not None and (now - last_seen_mono) > self._coast_timeout:
+                                res = ExecuteGuidance.Result()
+                                res.success = False
+                                res.outcome_code = "TARGET_LOST"
+                                return res
+                            heading_to_gate = math.atan2(dy, dx)
+                            vx = _clamp(0.4 * dist_xy, 0.0, 0.4)
+                            self._publish_setpoint(mode, vx=vx, vy=0.0, z_des=tz, yaw_des=heading_to_gate, yaw_rate_des=0.0)
+                        else:
+                            vx, vy, z_cmd, yaw_des, yaw_rate = self._compute_servo_commands(
+                                active_det, tz, yaw, surge_scale=0.35
+                            )
+                            self._publish_setpoint(mode, vx=0.0, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
+                            if abs(float(active_det.err_u_px)) <= pos_tol:
+                                if aligned_since_mono is None:
+                                    aligned_since_mono = now
+                                elif (now - aligned_since_mono) >= 0.5:
+                                    gate_stage = "DRIVE_THROUGH"
+                                    gate_pass_start_mono = now
+                                    gate_entry_xy = (x, y)
+                                    gate_locked_yaw = yaw
+                            else:
+                                aligned_since_mono = None
+
+                        goal_handle.publish_feedback(feedback)
+
+                    elif gate_stage == "DRIVE_THROUGH":
+                        pass_yaw = gate_locked_yaw if gate_locked_yaw is not None else yaw
+                        self._publish_setpoint(mode, vx=self._gate_surge, vy=0.0, z_des=tz, yaw_des=pass_yaw, yaw_rate_des=0.0)
+                        traveled = math.hypot(x - gate_entry_xy[0], y - gate_entry_xy[1]) if gate_entry_xy else 0.0
+                        pass_elapsed = (now - gate_pass_start_mono) if gate_pass_start_mono else 0.0
+
+                        feedback.position_error = float(max(0.0, self._gate_clear_dist - traveled))
+                        goal_handle.publish_feedback(feedback)
+
+                        if traveled >= self._gate_clear_dist or pass_elapsed >= self._gate_pass_timeout:
+                            self._publish_setpoint(mode, 0.0, 0.0, tz, pass_yaw, 0.0)
+                            res = ExecuteGuidance.Result()
+                            res.success = True
+                            res.outcome_code = "REACHED"
+                            res.final_pos_error = float(max(0.0, self._gate_clear_dist - traveled))
+                            res.final_yaw_error = float(abs(_normalize_angle(pass_yaw - yaw)))
+                            goal_handle.succeed()
+                            return res
+
+                rate.sleep()
+
+        finally:
+            self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = GuidanceServoServer()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()

@@ -1,0 +1,130 @@
+bt_mission_planner:
+  ros__parameters:
+
+    mission:
+      total_timeout_sec: 300.0
+      tick_rate_hz: 15.0
+      odom_state_timeout_sec: 0.5
+      vision_state_timeout_sec: 0.5
+      default_cruise_depth: 1.0
+      surface_depth_m: 0.05 # The target depth that the mission planner sets when the AUV is surfacing
+    
+    arena: 
+      width_x_m: 20.0
+      length_x_m: 25.0
+      # Setting the boundaries so that the AUV does not collide with walls and operates safely
+      min_x_m: 0.5
+      max_x_m: 19.5
+      min_y_m: 0.5
+      max_y_m: 24.5
+      safe_min_depth_m: 0.2
+      safe_max_depth_m: 2.5
+
+    # Ordered Mission Objectives
+    # Adjust the coordinates (x, y, z, yaw_deg) to match the pool origin and frame conventions
+    objectives:
+     - id: "buoy_approach"
+       type: "BUOY"
+       target_class: "buoy"
+       waypoint: {x: 10.0, y: 5.0, z: 1.0, yaw_deg: 0.0} # setting the target waypoint
+       pos_tolerance_m: 0.45
+       yaw_tolerance_deg: 10.0
+       timeout_sec: 60.0
+       max_retries: 2
+       search:
+        pattern: "SWEEP"
+        radius_m: 2.0
+        timeout_sec: 20.0
+       servo:
+        enabled: true
+        timeout_sec: 25.0
+        hold_duration_sec: 0.0
+        pixel_err_tol_px: 25.0
+       payload:
+        required:false
+        action_type: "NONE"
+
+     - id: "gate_pass"
+       type: "GATE"
+       target_class: "gate"
+       waypoint: { x: 15.0, y: 10.0, z: 1.0, yaw_deg: 0.0}
+       pos_tolerance_m: 0.50
+       yaw_tolerance_deg: 10.0
+       timeout_sec: 60.0
+       max_retries: 2
+       search:
+        pattern: "SWEEP"
+        radius_m: 2.5
+        timeout_sec: 20.0
+       servo:
+        enabled: true
+        timeout_sec: 30.0
+        hold_duration_sec: 1.0
+        pixel_err_tol_px: 20.0
+       gate_pass:
+        clearance_dist_m: 1.8
+        pass_surge_mps: 0.45
+        pass_timeout_sec: 8.0
+       payload:
+        required:false
+        action_type: "NONE"
+
+     - id: "marker_bin_drop"
+       type: "BIN_DROP"
+       target_class: "bin"
+       waypoint: { x: 10.0, y: 14.0, z: 1.0, yaw_deg: 0.0}
+       pos_tolerance_m: 0.30
+       yaw_tolerance_deg: 8.0
+       timeout_sec: 75.0
+       max_retries: 2
+       search:
+        pattern: "LAWNMOWER"
+        radius_m: 2.5
+        timeout_sec: 25.0
+       servo:
+        enabled: true
+        timeout_sec: 30.0
+        hold_duration_sec: 1.0
+        pixel_err_tol_px: 20.0
+       payload:
+        required: true
+        action_type: "DROP_MARKER"
+        hold_timeout_sec: 5.0
+
+     - id: "torpedo_target"
+       type: "TORPEDO"
+       target_class: "torpedo_target"
+       waypoint: { x: 13.0, y: 18.0, z: 1.0, yaw_deg: 30.0}
+       pos_tolerance_m: 0.35
+       yaw_tolerance_deg: 6.0
+       timeout_sec: 75.0
+       max_retries: 2
+       search:
+        pattern: "SWEEP"
+        radius_m: 2.0
+        timeout_sec: 20.0
+       servo:
+        enabled: true
+        timeout_sec: 25.0
+        hold_duration_sec: 1.0
+        pixel_err_tol_px: 18.0
+       payload:
+        required: true
+        action_type: "FIRE_TORPEDO"
+        hold_timeout_sec: 5.0
+      
+guidance_servo_server: # converts the camera detections into smooth motion commands (vx, vy, z_des, yaw_des) for the control layer
+  ros__parameters:
+    loop_rate_hz: 30.0 # Runs the guidance/visual servoing setpoint calculation
+    vision_coast_timeout_sec: 0.5 # target detections drop out for up to 0.5 s
+    min_detection_confidence: 0.55 
+    velocity_limits: # max velocity given to the thrusters 
+      max_surge_mps: 0.80
+      max_sway_mps: 0.40
+      max_yaw_rate_dps: 25.0
+      max_vertical_speed_mps: 0.25
+    servo_gains:
+      kp_yaw_from_u: 0.04
+      kp_sway_from_u: 0.0015
+      kp_surge_from_area_err: 0.0002
+      desired_target_area_px: 18000.0
