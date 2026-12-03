@@ -1,14 +1,13 @@
 import json
 import time
 from typing import Callable, List
-import yaml # To load the mission config file
+import yaml
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Odometry, String
+from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool, String
 import py_trees
-from py_trees.common import Status
-
-
+from py_trees.common import OneShotPolicy, Status
 
 from auv_interfaces.msg import ControlStatus, TargetDetectionArray
 
@@ -31,6 +30,43 @@ class LambdaCondition(py_trees.behaviour.Behaviour):
     def update(self) -> Status:
         return Status.SUCCESS if self._predicate(self._blackboard) else Status.FAILURE
 
+
+class EnableControlLeaf(py_trees.behaviour.Behaviour):
+    """Wait for control server arming to finish, then enable /control/enable."""
+
+    def __init__(self, node: Node, bb: dict, enable_pub) -> None:
+        super().__init__(name="EnableControl")
+        self._node = node
+        self._bb = bb
+        self._enable_pub = enable_pub
+
+    def update(self) -> Status:
+        if self._bb.get("control_status_text", "") == "Arming":
+            self._bb["active_stage"] = "WAIT_ARMING"
+            return Status.RUNNING
+
+        msg = Bool()
+        msg.data = True
+        self._enable_pub.publish(msg)
+        return Status.SUCCESS
+
+
+class DisarmControlLeaf(py_trees.behaviour.Behaviour):
+    """Publish /control/enable = False once the mission completes."""
+
+    def __init__(self, enable_pub, bb: dict) -> None:
+        super().__init__(name="DisarmControl")
+        self._enable_pub = enable_pub
+        self._bb = bb
+
+    def update(self) -> Status:
+        msg = Bool()
+        msg.data = False
+        self._enable_pub.publish(msg)
+        self._bb["active_stage"] = "MISSION_COMPLETE"
+        return Status.SUCCESS
+
+
 class BTPyTreesPlannerNode(Node):
     def __init__(self) -> None:
         super().__init__("bt_mission_planner")
@@ -41,14 +77,15 @@ class BTPyTreesPlannerNode(Node):
         planner_cfg = cfg_root.get("bt_mission_planner", {}).get("ros__parameters", {})
 
         mission_cfg = planner_cfg.get("mission", {})
-        self._total_timeout = float(mission_cfg.get("total_timeout_sec"))
-        self._tick_rate = float(mission_cfg.get("tick_rate_hz"))
-        self._odom_state = float(mission_cfg.get("odom_state_timeout_sec"))
-        self._vision_state = float(mission_cfg.get("vision_state_timeout_sec"))
+        self._arena_cfg = planner_cfg.get("arena", {})
+        self._total_timeout = float(mission_cfg.get("total_timeout_sec", 300.0))
+        self._tick_rate = float(mission_cfg.get("tick_rate_hz", 15.0))
+        self._odom_state = float(mission_cfg.get("odom_state_timeout_sec", 0.5))
+        self._vision_state = float(mission_cfg.get("vision_state_timeout_sec", 0.5))
         self._min_conf = float(
             cfg_root.get("guidance_servo_server", {})
             .get("ros__parameters", {})
-            .get("min_detection_confidence")
+            .get("min_detection_confidence", 0.55)
         )
 
         objectives = planner_cfg.get("objectives", [])
@@ -61,6 +98,7 @@ class BTPyTreesPlannerNode(Node):
             "latest_targets": [],
             "control_enabled": False,
             "control_fault": False,
+            "control_status_text": "",
             "mission_config": mission_cfg,
             "current_objective": objectives[0] if objectives else {},
             "active_stage": "INIT",
@@ -69,6 +107,7 @@ class BTPyTreesPlannerNode(Node):
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10)
         self.create_subscription(TargetDetectionArray, "/vision/targets", self._vision_cb, 10)
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_cb, 10)
+        self._enable_pub = self.create_publisher(Bool, "/control/enable", 10)
         self._status_pub = self.create_publisher(String, "/mission/status", 10)
 
         root = self._build_trees(objectives)
@@ -82,11 +121,9 @@ class BTPyTreesPlannerNode(Node):
         with open(path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
 
-    # updating the blackboard variables 
-
     def _odom_cb(self, msg: Odometry) -> None:
         self._bb["latest_odom"] = msg
-        self._bb["latest_odom_mono"] = time.monotonic()
+        self._bb["last_odom_mono"] = time.monotonic()
 
     def _vision_cb(self, msg: TargetDetectionArray) -> None:
         self._bb["latest_targets"] = getattr(msg, "detections", [])
@@ -95,9 +132,9 @@ class BTPyTreesPlannerNode(Node):
     def _ctrl_cb(self, msg: ControlStatus) -> None:
         self._bb["control_enabled"] = bool(getattr(msg, "enabled", True))
         self._bb["control_fault"] = bool(getattr(msg, "fault", False))
+        self._bb["control_status_text"] = str(getattr(msg, "status_msg", ""))
 
-
-    def _system_healthy(self, bb:dict) -> bool:
+    def _system_healthy(self, bb: dict) -> bool:
         now = time.monotonic()
         last_odom = bb["last_odom_mono"]
         if last_odom is None or (now - last_odom) > self._odom_state:
@@ -108,6 +145,20 @@ class BTPyTreesPlannerNode(Node):
 
     def _mission_time_left(self, bb: dict) -> bool:
         return (time.monotonic() - self._start_mono) < self._total_timeout
+
+    def _within_arena(self, bb: dict) -> bool:
+        if not self._arena_cfg:
+            return True
+        odom = bb.get("latest_odom")
+        if odom is None:
+            return False
+        p = odom.pose.pose.position
+        min_x = float(self._arena_cfg.get("min_x_m", -1e6))
+        max_x = float(self._arena_cfg.get("max_x_m", 1e6))
+        min_y = float(self._arena_cfg.get("min_y_m", -1e6))
+        max_y = float(self._arena_cfg.get("max_y_m", 1e6))
+        max_z = float(self._arena_cfg.get("safe_max_depth_m", 1e6))
+        return (min_x <= p.x <= max_x) and (min_y <= p.y <= max_y) and (p.z <= max_z)
 
     def _target_visible(self, bb: dict) -> bool:
         now = time.monotonic()
@@ -128,16 +179,16 @@ class BTPyTreesPlannerNode(Node):
 
     def _build_objective(self, obj: dict) -> py_trees.behaviour.Behaviour:
         obj_id = obj.get("id", "obj")
-        timeout_sec = float(obj.get("timeout_sec"))
+        timeout_sec = float(obj.get("timeout_sec", 60.0))
         max_retries = int(obj.get("max_retries", 1))
-        servo_enabled = bool(obj.get("servo", {}).get("enabled",  True))
+        servo_enabled = bool(obj.get("servo", {}).get("enabled", True))
         payload_required = bool(obj.get("payload", {}).get("required", False))
 
         transit = make_transit_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:TRANSIT"))
-        search = make_search_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}: SEARCH"))
-        servo = make_servo_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}: SERVO"))
-        pass_gate = make_pass_gate_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}: PASS_GATE"))
-        payload = make_payload_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}: PAYLOAD"))
+        search = make_search_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH"))
+        servo = make_servo_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO"))
+        pass_gate = make_pass_gate_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PASS_GATE"))
+        payload = make_payload_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PAYLOAD"))
 
         acquire_selector = py_trees.composites.Selector(name=f"{obj_id}_Acquire", memory=True)
         acquire_selector.add_children([
@@ -171,23 +222,46 @@ class BTPyTreesPlannerNode(Node):
         guard_seq = py_trees.composites.Sequence(name="SafetyAndTimeGuard", memory=False)
         guard_seq.add_children([
             LambdaCondition("IsSystemHealthy", self._bb, self._system_healthy),
-            LambdaCondition("IsMissionTimeRemaining", self._bb, self._mission_time_left)
+            LambdaCondition("IsMissionTimeRemaining", self._bb, self._mission_time_left),
+            LambdaCondition("IsWithinArena", self._bb, self._within_arena),
         ])
 
         mission_seq = py_trees.composites.Sequence(name="MissionObjectives", memory=True)
         for obj in objectives:
             mission_seq.add_child(self._build_objective(obj))
 
-        guarded_mission = py_trees.composites.Sequence(name="GuardedMission", memory=True)
-        guarded_mission.add_children([guard_seq, mission_seq])
+        end_surface = make_surface_leaf(
+            self,
+            self._bb,
+            lambda bb: bb.update({"active_stage": "OCTAGON_SURFACE"}),
+            emergency=False,
+        )
+        mission_seq.add_child(end_surface)
+        mission_seq.add_child(DisarmControlLeaf(self._enable_pub, self._bb))
 
-        surface = make_surface_leaf(
+        run_seq = py_trees.composites.Sequence(name="EnableAndRun", memory=True)
+        run_seq.add_children([
+            EnableControlLeaf(self, self._bb, self._enable_pub),
+            mission_seq,
+        ])
+
+        mission_oneshot = py_trees.decorators.OneShot(
+            name="MissionOneShot",
+            child=run_seq,
+            policy=OneShotPolicy.ON_SUCCESSFUL_COMPLETION,
+        )
+
+        guarded_mission = py_trees.composites.Sequence(name="GuardedMission", memory=False)
+        guarded_mission.add_children([guard_seq, mission_oneshot])
+
+        emergency_surface = make_surface_leaf(
             self,
             self._bb,
             lambda bb: bb.update({"active_stage": "SAFETY_SURFACE"}),
+            emergency=True,
         )
         root = py_trees.composites.Selector(name="MissionOrSurface", memory=False)
-        root.add_children([guarded_mission, surface])
+        root.add_children([guarded_mission, emergency_surface])
         return root
 
     def _tick_tree(self) -> None:
@@ -201,12 +275,19 @@ class BTPyTreesPlannerNode(Node):
         })
         self._status_pub.publish(msg)
 
+    def disarm(self) -> None:
+        msg = Bool()
+        msg.data = False
+        self._enable_pub.publish(msg)
+
+
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = BTPyTreesPlannerNode()
     try:
         rclpy.spin(node)
     finally:
+        node.disarm()
         node._tree.root.stop(Status.INVALID)
         node.destroy_node()
         rclpy.shutdown()

@@ -81,12 +81,17 @@ class GuidanceServoServer(Node):
         self._last_odom_mono: Optional[float] = None
         self._latest_vision: Optional[TargetDetectionArray] = None
         self._last_vision_mono: Optional[float] = None
+        self._goal_active: bool = False
+        self._last_z_des: float = self._default_depth
+        self._last_yaw_des: float = 0.0
+        self._has_published_setpoint: bool = False
 
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10, callback_group=self._cb_group)
         self.create_subscription(
             TargetDetectionArray, "/vision/targets", self._vision_cb, 10, callback_group=self._cb_group
         )
         self._setpoint_pub = self.create_publisher(MotionSetpoint, "/guidance/setpoint", 10)
+        self._idle_timer = self.create_timer(1.0, self._idle_publish_cb, callback_group=self._cb_group)
 
         self._action_server = ActionServer(
             self,
@@ -157,7 +162,32 @@ class GuidanceServoServer(Node):
         msg.z_des = float(z_des)
         msg.yaw_des = _normalize_angle(float(yaw_des))
         msg.yaw_rate_des = _clamp(yaw_rate_des, -self._max_yaw_rate, self._max_yaw_rate)
+        if valid:
+            self._last_z_des = msg.z_des
+            self._last_yaw_des = msg.yaw_des
+            self._has_published_setpoint = True
         self._setpoint_pub.publish(msg)
+
+    def _idle_publish_cb(self) -> None:
+        if self._goal_active:
+            return
+        if not self._has_published_setpoint:
+            pose = self._get_current_pose()
+            if pose is None:
+                self._publish_setpoint("IDLE", 0.0, 0.0, self._default_depth, 0.0, 0.0, valid=False)
+                return
+            self._last_z_des = self._default_depth
+            self._last_yaw_des = pose[3]
+            self._has_published_setpoint = True
+        self._publish_setpoint(
+            "IDLE",
+            vx=0.0,
+            vy=0.0,
+            z_des=self._last_z_des,
+            yaw_des=self._last_yaw_des,
+            yaw_rate_des=0.0,
+            valid=True,
+        )
 
     def _compute_servo_commands(
         self, det: TargetDetection, z_des: float, yaw_cur: float, surge_scale: float = 1.0
@@ -200,6 +230,7 @@ class GuidanceServoServer(Node):
         gate_stage = "ALIGN"
 
         rate = self.create_rate(max(self._loop_rate, 1.0))
+        self._goal_active = True
 
         try:
             while rclpy.ok():
@@ -382,6 +413,7 @@ class GuidanceServoServer(Node):
                 rate.sleep()
 
         finally:
+            self._goal_active = False
             self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
 
 

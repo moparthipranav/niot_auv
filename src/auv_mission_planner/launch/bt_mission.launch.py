@@ -30,6 +30,14 @@ def generate_launch_description():
         executable="guidance_servo_server",
         name="guidance_servo_server",
         output="screen",
+        parameters=[LaunchConfiguration("mission_config")],
+    )
+
+    control = Node(
+        package="auv_control",
+        executable="control_server",
+        name="motion_control_server",
+        output="screen",
     )
 
     payload = Node(
@@ -39,4 +47,4 @@ def generate_launch_description():
         output="screen",
     )
 
-    return LaunchDescription([mission_config, guidance, payload, planner])
+    return LaunchDescription([mission_config, control, guidance, payload, planner])

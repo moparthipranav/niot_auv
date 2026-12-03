@@ -8,6 +8,7 @@ bt_mission_planner:
       vision_state_timeout_sec: 0.5
       default_cruise_depth: 1.0
       surface_depth_m: 0.05 # The target depth that the mission planner sets when the AUV is surfacing
+      octagon_waypoint: {x: 10.0, y: 24.0, z: 0.05, yaw_deg: 0.0}
     
     arena: 
       width_x_m: 20.0
@@ -41,7 +42,7 @@ bt_mission_planner:
         hold_duration_sec: 0.0
         pixel_err_tol_px: 25.0
        payload:
-        required:false
+        required: false
         action_type: "NONE"
 
      - id: "gate_pass"
@@ -66,7 +67,7 @@ bt_mission_planner:
         pass_surge_mps: 0.45
         pass_timeout_sec: 8.0
        payload:
-        required:false
+        required: false
         action_type: "NONE"
 
      - id: "marker_bin_drop"
