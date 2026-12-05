@@ -11,6 +11,7 @@ import numpy as np
 import time
 from geometry_msgs.msg import Vector3
 from std_msgs.msg import Bool, Float32MultiArray, String
+from auv_interfaces.msg import TargetDetection, TargetDetectionArray
 from auv_vision.inference_client import InferenceClient, InferenceError
 
 # Camera Parameters
@@ -97,6 +98,9 @@ class ObjectDetectionSubscriber(Node):
         )
         self.detections_publisher = self.create_publisher(
             String, '/vision/detections', 10
+        )
+        self.targets_publisher = self.create_publisher(
+            TargetDetectionArray, '/vision/targets', 10
         )
         self.debug_publisher = self.create_publisher(
             Image, '/vision/debug_image', 10
@@ -211,6 +215,21 @@ class ObjectDetectionSubscriber(Node):
         annotated_frame = cv_image.copy()
         frame_height, frame_width = cv_image.shape[:2]
 
+        targets_msg = TargetDetectionArray()
+        targets_msg.header = msg.header
+        if targets_msg.header.stamp.sec == 0 and targets_msg.header.stamp.nanosec == 0:
+            targets_msg.header.stamp = self.get_clock().now().to_msg()
+        targets_msg.image_width = int(frame_width)
+        targets_msg.image_height = int(frame_height)
+
+        canonical_names = {
+            'marker': 'marker',
+            'gate': 'gate',
+            'bin': 'bin',
+            'target': 'buoy',
+            'torpedo': 'torpedo_target',
+        }
+
         # Keep depth, camera coordinates, mission selection and ROS publishing local.
         for box in remote_detections:
             x1, y1, x2, y2 = (
@@ -225,7 +244,8 @@ class ObjectDetectionSubscriber(Node):
             u = (x1 + x2) / 2.0
             v = (y1 + y2) / 2.0
             width_pixels = x2 - x1
-            if width_pixels <= 0:
+            height_pixels = y2 - y1
+            if width_pixels <= 0 or height_pixels <= 0:
                 continue
             mission_object = next(
                 (
@@ -234,17 +254,31 @@ class ObjectDetectionSubscriber(Node):
                 ),
                 None,
             )
+
+            det_msg = TargetDetection()
+            det_msg.class_name = canonical_names.get(mission_object, class_name)
+            det_msg.confidence = float(confidence)
+            det_msg.center_u_px = float(u)
+            det_msg.center_v_px = float(v)
+            det_msg.err_u_px = float(u - (frame_width / 2.0))
+            det_msg.err_v_px = float(v - (frame_height / 2.0))
+            det_msg.area_px = float(width_pixels * height_pixels)
+
             real_width = (
                 self.real_bin_width
                 if mission_object == 'bin'
                 else self.real_buoy_width
             )
             if not math.isfinite(real_width) or real_width <= 0:
+                targets_msg.detections.append(det_msg)
                 continue
             depth = self.transform.estimate_depth(real_width, width_pixels)
             if not math.isfinite(depth) or depth <= 0:
+                targets_msg.detections.append(det_msg)
                 continue
             X, Y, Z = self.transform.image_to_camera(u, v, depth)
+            det_msg.relative_offset_body = Vector3(x=float(Z), y=float(-X), z=float(-Y))
+            targets_msg.detections.append(det_msg)
             norm_x = (u - frame_width / 2.0) / (frame_width / 2.0)
             norm_y = (v - frame_height / 2.0) / (frame_height / 2.0)
 
@@ -278,6 +312,8 @@ class ObjectDetectionSubscriber(Node):
                 2,
                 cv2.LINE_AA
             )
+
+        self.targets_publisher.publish(targets_msg)
 
         for mission_object, publisher in self.found_publishers.items():
             detection = detections.get(mission_object)

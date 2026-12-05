@@ -136,15 +136,46 @@ been made safe.
 
 ## Dropper Gazebo simulation
 
-`auv_sim` also has a bin-vision/dropper test world. It starts Gazebo, bridges
-camera and control topics, starts bin detection, the reactive controller, and
-the dropper mission. Its launch defaults include an example `bin_width` and
-camera focal length; set these to calibrated values for meaningful range
-estimates.
+`auv_sim` also has a bin-drop test world. The legacy `dropper_test.launch.py`
+uses the reactive controller and legacy dropper mission. To run the task with
+the newer setpoint-based architecture and without those legacy nodes, use:
+
+```bash
+ros2 launch auv_sim bin_drop_new_architecture.launch.py
+```
+
+This runs the behavior-tree planner, guidance server, `auv_control` setpoint
+controller, payload action server, and a simulation-only adapter for Gazebo's
+velocity and detachable-joint interfaces. It also uses the new simulation
+bin-target detector. Hardware PWM is disabled. See `src/auv_sim/README.md`
+for details.
+
+The legacy launch remains available as:
 
 ```bash
 ros2 launch auv_sim dropper_test.launch.py
 ```
+
+## Full competition-course Gazebo simulation
+
+The new-architecture course models the 20 m by 25 m pool, starts the AUV at
+`(-11.1, 0, 2)`. Its connected orange route bends through the course between
+the buoy, L-gate, X bin, torpedo target, and right-octagon exit; the X bin and
+torpedo are in separate lateral lanes, with the O-marked bin modeled as a
+second course fixture. Each mission leg follows the orange path to its task
+approach. The mission uses the new setpoint architecture without the legacy
+sequencer, reactive controller, or perception nodes:
+
+```bash
+colcon build --symlink-install --packages-up-to auv_sim
+source install/setup.bash
+ros2 launch auv_sim competition_mission_new_architecture.launch.py
+```
+
+Use `gui:=false` for a headless run. Progress is published on
+`/mission/status`; payload actuator requests are published on
+`/m64/command`. Failed required objectives stop the sequence and trigger the
+safety-surface behavior.
 
 Useful observation commands in separate terminals:
 

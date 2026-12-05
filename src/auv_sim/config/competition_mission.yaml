@@ -1,0 +1,123 @@
+bt_mission_planner:
+  ros__parameters:
+    mission:
+      total_timeout_sec: 300.0
+      tick_rate_hz: 15.0
+      odom_state_timeout_sec: 1.0
+      vision_state_timeout_sec: 1.0
+      surface_depth_m: 2.8
+      octagon_waypoint: {x: 10.8, y: 6.5, z: 2.8, yaw_deg: 0.0}
+    arena:
+      min_x_m: -12.2
+      max_x_m: 12.2
+      min_y_m: -9.7
+      max_y_m: 9.7
+      safe_max_depth_m: 4.0
+    objectives:
+      - id: orange_path
+        type: PATH
+        target_class: orange_path
+        waypoint: {x: -8.0, y: 0.0, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.25
+        yaw_tolerance_deg: 12.0
+        timeout_sec: 50.0
+        max_retries: 1
+        path:
+          timeout_sec: 40.0
+
+      - id: buoy_task
+        type: BUOY
+        target_class: red_buoy
+        waypoint: {x: -5.2, y: 0.0, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.25
+        yaw_tolerance_deg: 10.0
+        timeout_sec: 70.0
+        max_retries: 1
+        search:
+          timeout_sec: 12.0
+          radius_m: 1.0
+        servo:
+          enabled: false
+        path:
+          follow: true
+          waypoint: {x: -5.2, y: 0.0, z: 2.0, yaw_deg: 0.0}
+          timeout_sec: 40.0
+
+      - id: l_gate
+        type: GATE
+        target_class: l_gate
+        waypoint: {x: -0.5, y: -4.5, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.5
+        yaw_tolerance_deg: 15.0
+        timeout_sec: 65.0
+        max_retries: 1
+        search:
+          timeout_sec: 12.0
+          radius_m: 1.0
+        servo:
+          enabled: false
+          pixel_err_tol_px: 40.0
+        gate_pass:
+          clearance_dist_m: 1.8
+          pass_surge_mps: 0.35
+          pass_timeout_sec: 8.0
+        path:
+          follow: true
+          waypoint: {x: -0.5, y: -4.5, z: 2.0, yaw_deg: 0.0}
+          timeout_sec: 55.0
+
+      - id: marker_bin_drop
+        type: BIN_DROP
+        target_class: bin
+        waypoint: {x: 3.5, y: -3.0, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.25
+        yaw_tolerance_deg: 10.0
+        timeout_sec: 60.0
+        max_retries: 1
+        search:
+          timeout_sec: 12.0
+          radius_m: 1.0
+        servo:
+          enabled: false
+        payload:
+          required: true
+          action_type: DROP_MARKER
+          hold_timeout_sec: 8.0
+        path:
+          follow: true
+          waypoint: {x: 3.5, y: -3.0, z: 2.0, yaw_deg: 0.0}
+          timeout_sec: 40.0
+
+      - id: torpedo_heart
+        type: TORPEDO
+        target_class: torpedo_target
+        waypoint: {x: 5.5, y: 3.5, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.25
+        yaw_tolerance_deg: 8.0
+        timeout_sec: 70.0
+        max_retries: 1
+        search:
+          timeout_sec: 12.0
+          radius_m: 1.0
+        servo:
+          enabled: false
+        payload:
+          required: true
+          action_type: FIRE_TORPEDO
+          hold_timeout_sec: 8.0
+        path:
+          follow: true
+          waypoint: {x: 5.5, y: 3.5, z: 2.0, yaw_deg: 0.0}
+          timeout_sec: 55.0
+
+      - id: exit_path
+        type: PATH
+        target_class: orange_path
+        waypoint: {x: 10.3, y: 6.0, z: 2.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.3
+        yaw_tolerance_deg: 12.0
+        timeout_sec: 80.0
+        max_retries: 1
+        path:
+          timeout_sec: 70.0
+

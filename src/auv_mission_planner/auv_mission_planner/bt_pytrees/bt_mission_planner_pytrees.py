@@ -14,6 +14,7 @@ from auv_interfaces.msg import ControlStatus, TargetDetectionArray
 from .pytrees_mission_actions import (
     make_payload_leaf,
     make_pass_gate_leaf,
+    make_path_follow_leaf,
     make_surface_leaf,
     make_search_leaf,
     make_servo_leaf,
@@ -54,16 +55,22 @@ class EnableControlLeaf(py_trees.behaviour.Behaviour):
 class DisarmControlLeaf(py_trees.behaviour.Behaviour):
     """Publish /control/enable = False once the mission completes."""
 
-    def __init__(self, enable_pub, bb: dict) -> None:
+    def __init__(
+        self,
+        enable_pub,
+        bb: dict,
+        completion_stage: str = "MISSION_COMPLETE",
+    ) -> None:
         super().__init__(name="DisarmControl")
         self._enable_pub = enable_pub
         self._bb = bb
+        self._completion_stage = completion_stage
 
     def update(self) -> Status:
         msg = Bool()
         msg.data = False
         self._enable_pub.publish(msg)
-        self._bb["active_stage"] = "MISSION_COMPLETE"
+        self._bb["active_stage"] = self._completion_stage
         return Status.SUCCESS
 
 
@@ -72,7 +79,11 @@ class BTPyTreesPlannerNode(Node):
         super().__init__("bt_mission_planner")
 
         self.declare_parameter("mission_config_path", "")
+        self.declare_parameter("objective_id", "")
+        self.declare_parameter("skip_transit", False)
         cfg_path = self.get_parameter("mission_config_path").get_parameter_value().string_value
+        objective_id = self.get_parameter("objective_id").get_parameter_value().string_value.strip()
+        self._skip_transit = bool(self.get_parameter("skip_transit").value)
         cfg_root = self._load_config(cfg_path)
         planner_cfg = cfg_root.get("bt_mission_planner", {}).get("ros__parameters", {})
 
@@ -89,6 +100,12 @@ class BTPyTreesPlannerNode(Node):
         )
 
         objectives = planner_cfg.get("objectives", [])
+        if objective_id:
+            objectives = [o for o in objectives if o.get("id") == objective_id]
+            if not objectives:
+                self.get_logger().error(f"No objective matched objective_id='{objective_id}'")
+            else:
+                self.get_logger().info(f"Running single-objective test: {objective_id}")
 
         self._start_mono = time.monotonic()
         self._bb = {
@@ -96,6 +113,7 @@ class BTPyTreesPlannerNode(Node):
             "last_vision_mono": None,
             "latest_odom": None,
             "latest_targets": [],
+            "vision_cache": {},
             "control_enabled": False,
             "control_fault": False,
             "control_status_text": "",
@@ -126,8 +144,18 @@ class BTPyTreesPlannerNode(Node):
         self._bb["last_odom_mono"] = time.monotonic()
 
     def _vision_cb(self, msg: TargetDetectionArray) -> None:
-        self._bb["latest_targets"] = getattr(msg, "detections", [])
-        self._bb["last_vision_mono"] = time.monotonic()
+        received_mono = time.monotonic()
+        cache = self._bb["vision_cache"]
+        for detection in getattr(msg, "detections", []):
+            class_name = getattr(detection, "class_name", "")
+            if class_name:
+                cache[class_name] = (detection, received_mono)
+        self._bb["latest_targets"] = [
+            detection
+            for detection, seen_mono in cache.values()
+            if (received_mono - seen_mono) <= self._vision_state
+        ]
+        self._bb["last_vision_mono"] = received_mono
 
     def _ctrl_cb(self, msg: ControlStatus) -> None:
         self._bb["control_enabled"] = bool(getattr(msg, "enabled", True))
@@ -183,8 +211,11 @@ class BTPyTreesPlannerNode(Node):
         max_retries = int(obj.get("max_retries", 1))
         servo_enabled = bool(obj.get("servo", {}).get("enabled", True))
         payload_required = bool(obj.get("payload", {}).get("required", False))
+        path_cfg = obj.get("path", {})
+        follow_path = obj.get("type") == "PATH" or bool(path_cfg.get("follow", False))
 
         transit = make_transit_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:TRANSIT"))
+        path_follow = make_path_follow_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PATH"))
         search = make_search_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH"))
         servo = make_servo_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO"))
         pass_gate = make_pass_gate_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PASS_GATE"))
@@ -212,11 +243,26 @@ class BTPyTreesPlannerNode(Node):
         )
 
         obj_seq = py_trees.composites.Sequence(name=f"{obj_id}_Seq", memory=True)
-        obj_seq.add_children([transit, retry_act])
+        if follow_path:
+            path_retry = py_trees.decorators.Retry(
+                name=f"{obj_id}_PathRetry",
+                child=path_follow,
+                num_failures=max_retries,
+            )
+            obj_seq.add_child(path_retry)
+            if obj.get("type") != "PATH":
+                obj_seq.add_child(retry_act)
+        else:
+            if self._skip_transit:
+                obj_seq.add_child(retry_act)
+            else:
+                obj_seq.add_children([transit, retry_act])
 
-        # Advance to next objective even if this one misses/times out so the run never stalls
-        skip_on_fail = py_trees.decorators.FailureIsSuccess(name=f"{obj_id}_SkipOnFail", child=obj_seq)
-        return py_trees.decorators.Timeout(name=f"{obj_id}_Timeout", child=skip_on_fail, duration=timeout_sec)
+        return py_trees.decorators.Timeout(
+            name=f"{obj_id}_Timeout",
+            child=obj_seq,
+            duration=timeout_sec,
+        )
 
     def _build_trees(self, objectives: List[dict]) -> py_trees.behaviour.Behaviour:
         guard_seq = py_trees.composites.Sequence(name="SafetyAndTimeGuard", memory=False)
@@ -248,7 +294,7 @@ class BTPyTreesPlannerNode(Node):
         mission_oneshot = py_trees.decorators.OneShot(
             name="MissionOneShot",
             child=run_seq,
-            policy=OneShotPolicy.ON_SUCCESSFUL_COMPLETION,
+            policy=OneShotPolicy.ON_COMPLETION,
         )
 
         guarded_mission = py_trees.composites.Sequence(name="GuardedMission", memory=False)
@@ -260,8 +306,25 @@ class BTPyTreesPlannerNode(Node):
             lambda bb: bb.update({"active_stage": "SAFETY_SURFACE"}),
             emergency=True,
         )
+        emergency_surface_seq = py_trees.composites.Sequence(
+            name="EmergencySurfaceAndDisarm",
+            memory=True,
+        )
+        emergency_surface_seq.add_children([
+            emergency_surface,
+            DisarmControlLeaf(
+                self._enable_pub,
+                self._bb,
+                completion_stage="SAFETY_SURFACE_COMPLETE",
+            ),
+        ])
+        emergency_surface_once = py_trees.decorators.OneShot(
+            name="EmergencySurfaceOneShot",
+            child=emergency_surface_seq,
+            policy=OneShotPolicy.ON_COMPLETION,
+        )
         root = py_trees.composites.Selector(name="MissionOrSurface", memory=False)
-        root.add_children([guarded_mission, emergency_surface])
+        root.add_children([guarded_mission, emergency_surface_once])
         return root
 
     def _tick_tree(self) -> None:
@@ -287,7 +350,9 @@ def main(args=None) -> None:
     try:
         rclpy.spin(node)
     finally:
-        node.disarm()
+        if rclpy.ok():
+            node.disarm()
         node._tree.root.stop(Status.INVALID)
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()

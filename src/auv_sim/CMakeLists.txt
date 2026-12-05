@@ -22,10 +22,12 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-install(DIRECTORY launch worlds DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY launch worlds config DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS
   src/sim_detector.py
   src/torpedo_sim_driver.py
+  src/bin_drop_sim_adapter.py
+  src/bin_drop_target_detector.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -11,7 +11,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 
-from auv_interfaces.actions import ExecuteGuidance
+from auv_interfaces.action import ExecuteGuidance
 from auv_interfaces.msg import MotionSetpoint, TargetDetection, TargetDetectionArray
 
 
@@ -53,9 +53,17 @@ class GuidanceServoServer(Node):
         self.declare_parameter("velocity_limits.max_vertical_speed_mps", 0.25)
 
         self.declare_parameter("servo_gains.kp_yaw_from_u", 0.04)
+        self.declare_parameter("servo_gains.yaw_sign", -1.0)
+        self.declare_parameter("servo_gains.yaw_lookahead_sec", 0.35)
         self.declare_parameter("servo_gains.kp_sway_from_u", 0.0015)
         self.declare_parameter("servo_gains.kp_surge_from_area_err", 0.0002)
+        self.declare_parameter("servo_gains.kp_surge_from_v", 0.002)
+        self.declare_parameter("servo_gains.kp_z_from_v", 0.0)
         self.declare_parameter("servo_gains.desired_target_area_px", 18000.0)
+        self.declare_parameter("servo_gains.desired_area_buoy_px", 18000.0)
+        self.declare_parameter("servo_gains.desired_area_gate_px", 35000.0)
+        self.declare_parameter("servo_gains.desired_area_torpedo_px", 16000.0)
+        self.declare_parameter("servo_gains.desired_area_bin_px", 22000.0)
 
         self._loop_rate = float(self.get_parameter("loop_rate_hz").value)
         self._coast_timeout = float(self.get_parameter("vision_coast_timeout_sec").value)
@@ -72,15 +80,24 @@ class GuidanceServoServer(Node):
         self._max_vz = float(self.get_parameter("velocity_limits.max_vertical_speed_mps").value)
 
         self._kp_yaw_u = float(self.get_parameter("servo_gains.kp_yaw_from_u").value)
+        self._servo_yaw_sign = float(self.get_parameter("servo_gains.yaw_sign").value)
+        self._yaw_lookahead_sec = max(0.05, float(self.get_parameter("servo_gains.yaw_lookahead_sec").value))
         self._kp_sway_u = float(self.get_parameter("servo_gains.kp_sway_from_u").value)
         self._kp_surge_area = float(self.get_parameter("servo_gains.kp_surge_from_area_err").value)
+        self._kp_surge_v = float(self.get_parameter("servo_gains.kp_surge_from_v").value)
+        self._kp_z_v = float(self.get_parameter("servo_gains.kp_z_from_v").value)
         self._desired_area = float(self.get_parameter("servo_gains.desired_target_area_px").value)
+        self._class_areas = {
+            "buoy": float(self.get_parameter("servo_gains.desired_area_buoy_px").value),
+            "gate": float(self.get_parameter("servo_gains.desired_area_gate_px").value),
+            "torpedo_target": float(self.get_parameter("servo_gains.desired_area_torpedo_px").value),
+            "bin": float(self.get_parameter("servo_gains.desired_area_bin_px").value),
+        }
 
         self._cb_group = ReentrantCallbackGroup()
         self._latest_odom: Optional[Odometry] = None
         self._last_odom_mono: Optional[float] = None
-        self._latest_vision: Optional[TargetDetectionArray] = None
-        self._last_vision_mono: Optional[float] = None
+        self._vision_detections: dict[str, Tuple[TargetDetection, float]] = {}
         self._goal_active: bool = False
         self._last_z_des: float = self._default_depth
         self._last_yaw_des: float = 0.0
@@ -108,11 +125,19 @@ class GuidanceServoServer(Node):
         self._last_odom_mono = time.monotonic()
 
     def _vision_cb(self, msg: TargetDetectionArray) -> None:
-        self._latest_vision = msg
-        self._last_vision_mono = time.monotonic()
+        received_mono = time.monotonic()
+        for detection in msg.detections:
+            self._vision_detections[detection.class_name] = (detection, received_mono)
 
     def _goal_cb(self, goal_request: ExecuteGuidance.Goal) -> GoalResponse:
-        valid_modes = {"TRANSIT_POSE", "SEARCH_SWEEP", "VISUAL_SERVO", "PASS_GATE", "SURFACE_OCTAGON"}
+        valid_modes = {
+            "TRANSIT_POSE",
+            "FOLLOW_PATH",
+            "SEARCH_SWEEP",
+            "VISUAL_SERVO",
+            "PASS_GATE",
+            "SURFACE_OCTAGON",
+        }
         if goal_request.mode not in valid_modes:
             self.get_logger().warn(f"Rejected unknown guidance mode: {goal_request.mode}")
             return GoalResponse.REJECT
@@ -132,16 +157,11 @@ class GuidanceServoServer(Node):
         return float(p.x), float(p.y), float(p.z), float(yaw)
 
     def _find_best_detection(self, target_class: str) -> Optional[TargetDetection]:
-        if self._latest_vision is None or self._last_vision_mono is None:
+        cached = self._vision_detections.get(target_class)
+        if cached is None or (time.monotonic() - cached[1]) > self._coast_timeout:
             return None
-        if (time.monotonic() - self._last_vision_mono) > 0.5:
-            return None
-        best: Optional[TargetDetection] = None
-        for det in self._latest_vision.detections:
-            if det.class_name == target_class and det.confidence >= self._min_conf:
-                if best is None or det.confidence > best.confidence:
-                    best = det
-        return best
+        detection = cached[0]
+        return detection if detection.confidence >= self._min_conf else None
 
     def _publish_setpoint(
         self,
@@ -189,24 +209,40 @@ class GuidanceServoServer(Node):
             valid=True,
         )
 
+    def _desired_area_for_class(self, class_name: str) -> float:
+        return self._class_areas.get(class_name, self._desired_area)
+
     def _compute_servo_commands(
         self, det: TargetDetection, z_des: float, yaw_cur: float, surge_scale: float = 1.0
-    ) -> Tuple[float, float, float, float]:
-        # Note: verify sign convention of err_u_px against camera frame before pool actuation
+    ) -> Tuple[float, float, float, float, float]:
         err_u = float(det.err_u_px)
+        err_v = float(det.err_v_px)
         area = max(float(det.area_px), 1.0)
-        area_err = self._desired_area - area
+        desired_area = self._desired_area_for_class(det.class_name)
+        area_err = desired_area - area
 
-        yaw_rate = _clamp(-self._kp_yaw_u * err_u, -self._max_yaw_rate, self._max_yaw_rate)
-        vy = _clamp(-self._kp_sway_u * err_u, -self._max_sway, self._max_sway)
-        vx = _clamp(self._kp_surge_area * area_err * surge_scale, 0.0, self._max_surge * surge_scale)
+        yaw_rate = _clamp(self._servo_yaw_sign * self._kp_yaw_u * err_u, -self._max_yaw_rate, self._max_yaw_rate)
+        vy = _clamp(self._servo_yaw_sign * self._kp_sway_u * err_u, -self._max_sway, self._max_sway)
 
-        # Reduce forward surge when target is far off-center to keep it inside FOV
-        if abs(err_u) > 120.0:
-            vx *= 0.4
+        if det.class_name == "bin":
+            # Downward-facing camera: vertical image offset err_v drives forward/backward surge
+            vx = _clamp(
+                -self._kp_surge_v * err_v * surge_scale,
+                -self._max_surge * surge_scale,
+                self._max_surge * surge_scale,
+            )
+            z_cmd = z_des
+        else:
+            vx = _clamp(self._kp_surge_area * area_err * surge_scale, 0.0, self._max_surge * surge_scale)
+            # Reduce forward surge when target is far off-center to keep it inside FOV
+            if abs(err_u) > 120.0:
+                vx *= 0.4
+            z_cmd = z_des
+            if self._kp_z_v > 0.0:
+                z_cmd = _clamp(z_des + self._kp_z_v * err_v, max(0.1, z_des - 0.25), z_des + 0.25)
 
-        yaw_des = _normalize_angle(yaw_cur + yaw_rate * (1.0 / max(self._loop_rate, 1.0)))
-        return vx, vy, z_des, yaw_des, yaw_rate
+        yaw_des = _normalize_angle(yaw_cur + yaw_rate * self._yaw_lookahead_sec)
+        return vx, vy, z_cmd, yaw_des, yaw_rate
 
     def _execute_cb(self, goal_handle) -> ExecuteGuidance.Result:
         goal = goal_handle.request
@@ -246,9 +282,13 @@ class GuidanceServoServer(Node):
                 elapsed = now - start_mono
                 if elapsed > timeout_sec:
                     self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
+                    self.get_logger().warning(
+                        f"Guidance goal {mode} timed out after {elapsed:.1f}s."
+                    )
                     res = ExecuteGuidance.Result()
                     res.success = False
                     res.outcome_code = "TIMEOUT"
+                    goal_handle.abort()
                     return res
 
                 pose = self._get_current_pose()
@@ -278,17 +318,23 @@ class GuidanceServoServer(Node):
                 if mode in ("TRANSIT_POSE", "SURFACE_OCTAGON"):
                     heading_to_goal = math.atan2(dy, dx)
                     yaw_to_goal_err = _normalize_angle(heading_to_goal - yaw)
-                    # Blend toward goal heading when far, then align to target yaw near goal
-                    desired_yaw = heading_to_goal if dist_xy > pos_tol * 1.5 else tyaw
+                    desired_yaw = heading_to_goal if dist_xy > pos_tol else tyaw
                     yaw_rate = _clamp(1.2 * _normalize_angle(desired_yaw - yaw), -self._max_yaw_rate, self._max_yaw_rate)
                     align_factor = max(0.0, math.cos(yaw_to_goal_err))
                     vx = _clamp(0.7 * dist_xy * align_factor, 0.0, self._max_surge * 0.75)
+                    depth_tol = 0.1
+                    if mode == "SURFACE_OCTAGON" and abs(z - tz) > depth_tol:
+                        vx = 0.0
                     z_cmd = _clamp(tz, z - self._max_vz * 0.5, z + self._max_vz * 0.5) if mode != "SURFACE_OCTAGON" else tz
 
                     self._publish_setpoint(mode, vx=vx, vy=0.0, z_des=z_cmd, yaw_des=desired_yaw, yaw_rate_des=yaw_rate)
                     goal_handle.publish_feedback(feedback)
 
-                    if dist_xy <= pos_tol and abs(yaw_err) <= yaw_tol:
+                    if (
+                        dist_xy <= pos_tol
+                        and abs(z - tz) <= depth_tol
+                        and abs(yaw_err) <= yaw_tol
+                    ):
                         res = ExecuteGuidance.Result()
                         res.success = True
                         res.outcome_code = "REACHED"
@@ -296,6 +342,74 @@ class GuidanceServoServer(Node):
                         res.final_yaw_error = float(abs(yaw_err))
                         goal_handle.succeed()
                         return res
+
+                elif mode == "FOLLOW_PATH":
+                    active_det = det
+                    if active_det is None and last_det is not None and last_seen_mono is not None:
+                        if (now - last_seen_mono) <= self._coast_timeout:
+                            active_det = last_det
+
+                    if active_det is None:
+                        self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
+                        goal_handle.publish_feedback(feedback)
+                        detection_expired = (
+                            now - start_mono
+                            if last_seen_mono is None
+                            else now - last_seen_mono
+                        ) > self._coast_timeout
+                        if detection_expired:
+                            self.get_logger().warning(
+                                "Path guidance lost the orange path."
+                            )
+                            res = ExecuteGuidance.Result()
+                            res.success = False
+                            res.outcome_code = "TARGET_LOST"
+                            goal_handle.abort()
+                            return res
+                    else:
+                        if dist_xy <= pos_tol:
+                            desired_yaw = tyaw
+                            vx = 0.0
+                        else:
+                            camera_yaw_rate = _clamp(
+                                -self._kp_yaw_u * float(active_det.err_u_px),
+                                -self._max_yaw_rate,
+                                self._max_yaw_rate,
+                            )
+                            heading_to_goal = math.atan2(dy, dx)
+                            desired_yaw = _normalize_angle(
+                                heading_to_goal
+                                + camera_yaw_rate / max(self._loop_rate, 1.0)
+                            )
+                            yaw_error_to_path = _normalize_angle(desired_yaw - yaw)
+                            vx = _clamp(
+                                0.30 * max(0.0, math.cos(yaw_error_to_path)),
+                                0.0,
+                                self._max_surge * 0.5,
+                            )
+                        yaw_error_to_path = _normalize_angle(desired_yaw - yaw)
+                        yaw_rate = _clamp(
+                            1.2 * yaw_error_to_path,
+                            -self._max_yaw_rate,
+                            self._max_yaw_rate,
+                        )
+                        self._publish_setpoint(
+                            mode,
+                            vx=vx,
+                            z_des=tz,
+                            yaw_des=desired_yaw,
+                            yaw_rate_des=yaw_rate,
+                        )
+                        goal_handle.publish_feedback(feedback)
+
+                        if dist_xy <= pos_tol and abs(yaw_err) <= yaw_tol:
+                            res = ExecuteGuidance.Result()
+                            res.success = True
+                            res.outcome_code = "REACHED"
+                            res.final_pos_error = float(dist_xy)
+                            res.final_yaw_error = float(abs(yaw_err))
+                            goal_handle.succeed()
+                            return res
 
                 elif mode == "SEARCH_SWEEP":
                     if target_visible:
@@ -324,10 +438,20 @@ class GuidanceServoServer(Node):
                     if active_det is None:
                         self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
                         goal_handle.publish_feedback(feedback)
-                        if last_seen_mono is None or (now - last_seen_mono) > self._coast_timeout:
+                        detection_expired = (
+                            now - start_mono
+                            if last_seen_mono is None
+                            else now - last_seen_mono
+                        ) > self._coast_timeout
+                        if detection_expired:
+                            self.get_logger().warning(
+                                "Visual servo could not acquire the target before "
+                                "the detection coast timeout."
+                            )
                             res = ExecuteGuidance.Result()
                             res.success = False
                             res.outcome_code = "TARGET_LOST"
+                            goal_handle.abort()
                             return res
                     else:
                         vx, vy, z_cmd, yaw_des, yaw_rate = self._compute_servo_commands(
@@ -335,13 +459,25 @@ class GuidanceServoServer(Node):
                         )
                         self._publish_setpoint(mode, vx=vx, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
 
-                        px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
-                        area_ok = abs(self._desired_area - float(active_det.area_px)) <= (0.25 * self._desired_area)
+                        if active_det.class_name == "bin":
+                            px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
+                            area_ok = True
+                        elif self._kp_z_v > 0.0:
+                            px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
+                            target_area = self._desired_area_for_class(active_det.class_name)
+                            area_ok = float(active_det.area_px) >= (0.75 * target_area)
+                        else:
+                            px_err = abs(float(active_det.err_u_px))
+                            target_area = self._desired_area_for_class(active_det.class_name)
+                            area_ok = float(active_det.area_px) >= (0.75 * target_area)
                         if px_err <= pos_tol and area_ok:
                             if aligned_since_mono is None:
                                 aligned_since_mono = now
                             elif (now - aligned_since_mono) >= self._servo_hold_sec:
                                 self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
+                                self.get_logger().info(
+                                    "Visual servo alignment hold completed."
+                                )
                                 res = ExecuteGuidance.Result()
                                 res.success = True
                                 res.outcome_code = "REACHED"
@@ -366,9 +502,13 @@ class GuidanceServoServer(Node):
                         if active_det is None:
                             # If never seen yet, steer toward gate waypoint; if lost after seeing, report TARGET_LOST
                             if last_seen_mono is not None and (now - last_seen_mono) > self._coast_timeout:
+                                self.get_logger().warning(
+                                    "Gate target was lost after acquisition."
+                                )
                                 res = ExecuteGuidance.Result()
                                 res.success = False
                                 res.outcome_code = "TARGET_LOST"
+                                goal_handle.abort()
                                 return res
                             heading_to_gate = math.atan2(dy, dx)
                             vx = _clamp(0.4 * dist_xy, 0.0, 0.4)
@@ -414,7 +554,8 @@ class GuidanceServoServer(Node):
 
         finally:
             self._goal_active = False
-            self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
+            if rclpy.ok():
+                self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
 
 
 def main(args=None) -> None:
@@ -425,6 +566,7 @@ def main(args=None) -> None:
     try:
         executor.spin()
     finally:
-        executor.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
+        executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
-        rclpy.shutdown()

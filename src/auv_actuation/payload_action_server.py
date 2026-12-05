@@ -2,6 +2,7 @@
 import time
 from typing import Optional
 
+import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -76,6 +77,7 @@ class PayloadActionServer(Node):
         action_type = goal.action_type
         hold_timeout = float(goal.hold_timeout_sec) if goal.hold_timeout_sec > 0.0 else 5.0
 
+        self.get_logger().info(f"Executing payload action {action_type}.")
         cmd_payload = self._drop_cmd_str if action_type == "DROP_MARKER" else self._fire_cmd_str
         start_mono = time.monotonic()
         actuate_sent = False
@@ -97,15 +99,25 @@ class PayloadActionServer(Node):
                 elapsed = now - start_mono
 
                 if elapsed > hold_timeout:
+                    self.get_logger().error(
+                        f"Payload action {action_type} timed out after {elapsed:.1f}s "
+                        f"(control_enabled={self._control_enabled}, "
+                        f"payload_armed={self._payload_armed})."
+                    )
                     res = ExecutePayload.Result()
                     res.success = False
                     res.status_msg = "TIMEOUT"
+                    goal_handle.abort()
                     return res
 
                 if self._control_fault:
+                    self.get_logger().error(
+                        f"Payload action {action_type} stopped by control fault."
+                    )
                     res = ExecutePayload.Result()
                     res.success = False
                     res.status_msg = "CONTROL_FAULT"
+                    goal_handle.abort()
                     return res
 
                 if self._require_ctrl_enabled and not self._control_enabled:
@@ -131,6 +143,7 @@ class PayloadActionServer(Node):
                     goal_handle.publish_feedback(fb)
                 elif not actuate_sent:
                     self._publish_m64(cmd_payload)
+                    self.get_logger().info(f"Published payload command {cmd_payload}.")
                     actuate_sent = True
                     actuate_sent_mono = now
                     fb = ExecutePayload.Feedback()
@@ -154,6 +167,9 @@ class PayloadActionServer(Node):
                         res = ExecutePayload.Result()
                         res.success = True
                         res.status_msg = f"COMPLETED_{action_type}"
+                        self.get_logger().info(
+                            f"Payload action {action_type} completed."
+                        )
                         goal_handle.succeed()
                         return res
 
@@ -173,4 +189,5 @@ def main(args=None) -> None:
     finally:
         executor.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()

@@ -1,0 +1,35 @@
+bt_mission_planner:
+  ros__parameters:
+    mission:
+      total_timeout_sec: 150.0
+      tick_rate_hz: 15.0
+      odom_state_timeout_sec: 1.0
+      vision_state_timeout_sec: 1.0
+      surface_depth_m: 0.5
+      octagon_waypoint: {x: 0.1, y: -0.1, z: 0.5, yaw_deg: 0.0}
+    arena:
+      min_x_m: -5.0
+      max_x_m: 5.0
+      min_y_m: -5.0
+      max_y_m: 5.0
+      safe_max_depth_m: 4.0
+    objectives:
+      - id: marker_bin_drop
+        type: BIN_DROP
+        target_class: bin
+        waypoint: {x: 0.0, y: 0.0, z: 1.0, yaw_deg: 0.0}
+        pos_tolerance_m: 0.1
+        yaw_tolerance_deg: 10.0
+        timeout_sec: 65.0
+        max_retries: 1
+        search:
+          timeout_sec: 15.0
+          radius_m: 1.5
+        servo:
+          enabled: false
+          timeout_sec: 20.0
+          pixel_err_tol_px: 50.0
+        payload:
+          required: true
+          action_type: DROP_MARKER
+          hold_timeout_sec: 8.0

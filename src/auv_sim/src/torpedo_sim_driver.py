@@ -50,7 +50,7 @@ class TorpedoSimulationDriver(Node):
         elapsed = time.monotonic() - self.launch_started_at
         if elapsed < 0:
             return
-        if elapsed < 0.7:
+        if elapsed < 1.4:
             command = Twist()
             command.linear.x = 2.0
             self.projectile_cmd_pub.publish(command)

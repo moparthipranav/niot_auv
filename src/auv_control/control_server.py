@@ -574,9 +574,11 @@ def main(args=None) -> None:
     try:
         rclpy.spin(node)
     finally:
-        node.shutdown()
+        if rclpy.ok():
+            node.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

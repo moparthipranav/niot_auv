@@ -3,7 +3,7 @@ from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from py_trees.common import Status
 
-from auv_interfaces.actions import ExecuteGuidance, ExecutePayload
+from auv_interfaces.action import ExecuteGuidance, ExecutePayload
 from .pytrees_action_leaf import RosActionLeaf
 
 def _make_pose_stamped(node: Node, wp: dict, frame_id: str = "map") -> PoseStamped:
@@ -37,6 +37,31 @@ def make_transit_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
         return goal
 
     return RosActionLeaf("TransitToPose", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+
+def make_path_follow_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        path_cfg = obj.get("path", {})
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "FOLLOW_PATH"
+        path_waypoint = path_cfg.get("waypoint", obj["waypoint"])
+        goal.target_pose = _make_pose_stamped(node, path_waypoint)
+        goal.target_class = path_cfg.get("target_class", "orange_path")
+        goal.timeout_sec = float(path_cfg.get("timeout_sec", obj.get("timeout_sec", 60.0)))
+        goal.pos_tolerance = float(obj.get("pos_tolerance_m", 0.35))
+        goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
+        return goal
+
+    return RosActionLeaf(
+        "FollowOrangePath",
+        node,
+        "/guidance/execute",
+        ExecuteGuidance,
+        bb,
+        build_goal,
+        _guidance_result,
+        pre_tick_fn,
+    )
 
 def make_search_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:

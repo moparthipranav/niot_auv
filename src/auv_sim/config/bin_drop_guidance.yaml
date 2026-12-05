@@ -1,0 +1,17 @@
+guidance_servo_server:
+  ros__parameters:
+    loop_rate_hz: 30.0
+    vision_coast_timeout_sec: 2.0
+    min_detection_confidence: 0.55
+    default_cruise_depth_m: 1.0
+    servo_hold_duration_sec: 0.5
+    velocity_limits:
+      max_surge_mps: 0.5
+      max_sway_mps: 0.4
+      max_yaw_rate_dps: 25.0
+      max_vertical_speed_mps: 0.25
+    servo_gains:
+      kp_yaw_from_u: 0.04
+      kp_sway_from_u: 0.0015
+      kp_surge_from_area_err: 0.0002
+      desired_target_area_px: 130000.0

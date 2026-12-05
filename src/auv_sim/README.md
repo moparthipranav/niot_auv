@@ -64,6 +64,66 @@ The simulation runs without a hardware serial connection. For the real AUV,
 calibrate `target_width_m` and `horizontal_fov` to the cutout and camera before
 relying on the estimated range.
 
+## Bin-drop simulation with the setpoint architecture
+
+Build and run the bin-drop task using the behavior-tree planner, guidance
+action server, setpoint controller, and payload action server:
+
+```bash
+colcon build --symlink-install --packages-up-to auv_sim
+source install/setup.bash
+ros2 launch auv_sim bin_drop_new_architecture.launch.py
+```
+
+To open the Gazebo graphical interface, use:
+
+```bash
+ros2 launch auv_sim bin_drop_new_architecture.launch.py gui:=true
+```
+
+This launch does not start the legacy reactive controller, dropper mission
+node, or bin detector. The new `bin_drop_target_detector` publishes the
+Gazebo camera's marked-bin detections as the new target-detection message.
+`bin_drop_sim_adapter` is simulation-only: it converts the setpoint
+controller's thruster outputs into Gazebo velocity commands and maps the new
+payload action to Gazebo's detachable-joint trigger. Hardware PWM is disabled.
+The default allocation has no lateral thruster authority, so the adapter
+doesn't command lateral translation. In this fixed-world task, waypoint
+transit centers the AUV over the bin, so visual servoing is disabled; the
+detected-bin check still gates payload release.
+
+## Full competition course with the setpoint architecture
+
+The full course follows the supplied pool layout (20 m wide by 25 m long),
+with boundary walls, a marked start, a connected eight-segment orange route,
+red/green/yellow buoys, an L-gate, separate O- and X-marked bins, a
+heart-aperture torpedo target in a different lane from the X bin, and two
+octagon exit markers. The AUV starts at `(-11.1, 0, 2)` facing along +X.
+Mission legs follow the orange route to each task approach, including the
+final exit leg. Its mounted torpedo sits below and behind the front-camera
+view so it does not appear as a rod across the image. The mission runs
+orange-path following, buoy approach, L-gate passage, X-bin marker drop,
+torpedo firing, and surfacing at the right octagon in that order. The launch
+uses the behavior-tree planner, guidance action server, setpoint controller,
+payload action server, new image detectors, and simulation-only Gazebo
+adapters. It does not start the legacy mission sequencer, reactive controller,
+or legacy perception nodes.
+
+Build and launch the visible Gazebo simulation:
+
+```bash
+colcon build --symlink-install --packages-up-to auv_sim
+source install/setup.bash
+ros2 launch auv_sim competition_mission_new_architecture.launch.py
+```
+
+For a headless run, use `gui:=false`. Mission progress is published as JSON
+on `/mission/status`; payload actions appear on `/m64/command`. The marker
+detaches into the bin, and the simulated torpedo is detached and propelled
+through the heart target. An objective failure aborts the remaining sequence
+and invokes the safety-surface behavior rather than silently skipping the
+failed task.
+
 Inspect the trigger and selected commands with:
 
 ```bash
