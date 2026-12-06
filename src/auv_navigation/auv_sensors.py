@@ -64,6 +64,7 @@ class AuvSensorsBridge(Node):
 
         self._stop = threading.Event()
         self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._rx_sock.bind((self._listen_ip, self._sensor_port))
         self._rx_sock.settimeout(0.2)
 

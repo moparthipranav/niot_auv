@@ -22,8 +22,13 @@ class CameraPublisher(Node):
         # Creating a publisher node on the topic '/camera/image_raw' with queue_size 10 which limits the amount of messages queued messages if the receiver is not accepting them
         self.publisher_ = self.create_publisher(Image, '/camera/image_raw', 10)
 
-        # Initialize the OpenCV capture device and CvBridge
-        self.cap = cv2.VideoCapture(source)
+        # Initialize the OpenCV capture device and CvBridge (prefer V4L2 for camera indices/devices)
+        if isinstance(source, int) or str(source).startswith('/dev/video'):
+            self.cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
+            if not self.cap.isOpened():
+                self.cap = cv2.VideoCapture(source)
+        else:
+            self.cap = cv2.VideoCapture(source)
         self.bridge = CvBridge()
 
         if not self.cap.isOpened():
@@ -58,8 +63,11 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        if hasattr(node, 'cap') and node.cap is not None:
+            node.cap.release()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
