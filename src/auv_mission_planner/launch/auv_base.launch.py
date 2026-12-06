@@ -93,8 +93,8 @@ def generate_launch_description():
 
     detector = Node(
         package="auv_vision",
-        executable="object_detector",
-        name="object_detector",
+        executable="classical_vision",
+        name="classical_vision_node",
         output="screen",
         condition=IfCondition(LaunchConfiguration("launch_vision")),
     )
