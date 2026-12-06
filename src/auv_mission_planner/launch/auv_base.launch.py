@@ -60,13 +60,19 @@ def generate_launch_description():
         parameters=[{"enable_hardware_pwm": False}],
     )
 
+    guidance_config = os.path.join(
+        get_package_share_directory("auv_guidance"),
+        "config",
+        "guidance_params.yaml",
+    )
+
     guidance = Node(
         package="auv_guidance",
         executable="guidance_servo_server",
         name="guidance_servo_server",
         output="screen",
         condition=IfCondition(LaunchConfiguration("launch_guidance")),
-        parameters=[LaunchConfiguration("mission_config")],
+        parameters=[guidance_config],
     )
 
     payload = Node(

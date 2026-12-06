@@ -25,12 +25,18 @@ def generate_launch_description():
         parameters=[{"mission_config_path": LaunchConfiguration("mission_config")}],
     )
 
+    guidance_config = os.path.join(
+        get_package_share_directory("auv_guidance"),
+        "config",
+        "guidance_params.yaml",
+    )
+
     guidance = Node(
         package="auv_guidance",
         executable="guidance_servo_server",
         name="guidance_servo_server",
         output="screen",
-        parameters=[LaunchConfiguration("mission_config")],
+        parameters=[guidance_config],
     )
 
     control = Node(

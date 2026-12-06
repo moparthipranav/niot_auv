@@ -55,7 +55,7 @@ class GuidanceServoServer(Node):
         self.declare_parameter("servo_gains.kp_yaw_from_u", 0.04)
         self.declare_parameter("servo_gains.yaw_sign", -1.0)
         self.declare_parameter("servo_gains.yaw_lookahead_sec", 0.35)
-        self.declare_parameter("servo_gains.kp_sway_from_u", 0.0015)
+        self.declare_parameter("servo_gains.kp_sway_from_u", 0.0)
         self.declare_parameter("servo_gains.kp_surge_from_area_err", 0.0002)
         self.declare_parameter("servo_gains.kp_surge_from_v", 0.002)
         self.declare_parameter("servo_gains.kp_z_from_v", 0.0)
@@ -255,6 +255,26 @@ class GuidanceServoServer(Node):
         timeout_sec = float(goal.timeout_sec) if goal.timeout_sec > 0.0 else 30.0
         pos_tol = float(goal.pos_tolerance) if goal.pos_tolerance > 0.0 else 0.35
         yaw_tol = float(goal.yaw_tolerance) if goal.yaw_tolerance > 0.0 else math.radians(10.0)
+        servo_hold_sec = (
+            float(goal.hold_duration_sec)
+            if getattr(goal, "hold_duration_sec", 0.0) > 0.0
+            else self._servo_hold_sec
+        )
+        gate_clear_dist = (
+            float(goal.clearance_dist_m)
+            if getattr(goal, "clearance_dist_m", 0.0) > 0.0
+            else self._gate_clear_dist
+        )
+        gate_surge = (
+            float(goal.pass_surge_mps)
+            if getattr(goal, "pass_surge_mps", 0.0) > 0.0
+            else self._gate_surge
+        )
+        gate_pass_timeout = (
+            float(goal.pass_timeout_sec)
+            if getattr(goal, "pass_timeout_sec", 0.0) > 0.0
+            else self._gate_pass_timeout
+        )
 
         start_mono = time.monotonic()
         last_seen_mono: Optional[float] = None
@@ -473,7 +493,7 @@ class GuidanceServoServer(Node):
                         if px_err <= pos_tol and area_ok:
                             if aligned_since_mono is None:
                                 aligned_since_mono = now
-                            elif (now - aligned_since_mono) >= self._servo_hold_sec:
+                            elif (now - aligned_since_mono) >= servo_hold_sec:
                                 self._publish_setpoint(mode, 0.0, 0.0, tz, yaw, 0.0)
                                 self.get_logger().info(
                                     "Visual servo alignment hold completed."
@@ -533,19 +553,19 @@ class GuidanceServoServer(Node):
 
                     elif gate_stage == "DRIVE_THROUGH":
                         pass_yaw = gate_locked_yaw if gate_locked_yaw is not None else yaw
-                        self._publish_setpoint(mode, vx=self._gate_surge, vy=0.0, z_des=tz, yaw_des=pass_yaw, yaw_rate_des=0.0)
+                        self._publish_setpoint(mode, vx=gate_surge, vy=0.0, z_des=tz, yaw_des=pass_yaw, yaw_rate_des=0.0)
                         traveled = math.hypot(x - gate_entry_xy[0], y - gate_entry_xy[1]) if gate_entry_xy else 0.0
                         pass_elapsed = (now - gate_pass_start_mono) if gate_pass_start_mono else 0.0
 
-                        feedback.position_error = float(max(0.0, self._gate_clear_dist - traveled))
+                        feedback.position_error = float(max(0.0, gate_clear_dist - traveled))
                         goal_handle.publish_feedback(feedback)
 
-                        if traveled >= self._gate_clear_dist or pass_elapsed >= self._gate_pass_timeout:
+                        if traveled >= gate_clear_dist or pass_elapsed >= gate_pass_timeout:
                             self._publish_setpoint(mode, 0.0, 0.0, tz, pass_yaw, 0.0)
                             res = ExecuteGuidance.Result()
                             res.success = True
                             res.outcome_code = "REACHED"
-                            res.final_pos_error = float(max(0.0, self._gate_clear_dist - traveled))
+                            res.final_pos_error = float(max(0.0, gate_clear_dist - traveled))
                             res.final_yaw_error = float(abs(_normalize_angle(pass_yaw - yaw)))
                             goal_handle.succeed()
                             return res
@@ -554,6 +574,7 @@ class GuidanceServoServer(Node):
 
         finally:
             self._goal_active = False
+            self.destroy_rate(rate)
             if rclpy.ok():
                 self._publish_setpoint(mode, 0.0, 0.0, tz, tyaw, 0.0, valid=True)
 

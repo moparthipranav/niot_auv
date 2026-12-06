@@ -35,6 +35,8 @@ class PayloadActionServer(Node):
         self._control_enabled = False
         self._control_fault = False
         self._payload_armed = False
+        self._marker_drops_done = 0
+        self._torpedo_shots_done = 0
 
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_status_cb, 10, callback_group=self._cb_group)
         self.create_subscription(Bool, "/payload/enable", self._payload_enable_cb, 10, callback_group=self._cb_group)
@@ -60,6 +62,12 @@ class PayloadActionServer(Node):
     def _goal_cb(self, goal_request: ExecutePayload.Goal) -> GoalResponse:
         if goal_request.action_type not in ("DROP_MARKER", "FIRE_TORPEDO"):
             self.get_logger().warn(f"Rejected unsupported payload action: {goal_request.action_type}")
+            return GoalResponse.REJECT
+        if goal_request.action_type == "DROP_MARKER" and self._marker_drops_done >= 1:
+            self.get_logger().warn("Rejected DROP_MARKER: marker already dropped this run.")
+            return GoalResponse.REJECT
+        if goal_request.action_type == "FIRE_TORPEDO" and self._torpedo_shots_done >= 2:
+            self.get_logger().warn("Rejected FIRE_TORPEDO: max 2 torpedo shots already fired.")
             return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
@@ -143,6 +151,10 @@ class PayloadActionServer(Node):
                     goal_handle.publish_feedback(fb)
                 elif not actuate_sent:
                     self._publish_m64(cmd_payload)
+                    if action_type == "DROP_MARKER":
+                        self._marker_drops_done += 1
+                    else:
+                        self._torpedo_shots_done += 1
                     self.get_logger().info(f"Published payload command {cmd_payload}.")
                     actuate_sent = True
                     actuate_sent_mono = now
@@ -176,7 +188,7 @@ class PayloadActionServer(Node):
                 rate.sleep()
 
         finally:
-            pass
+            self.destroy_rate(rate)
 
 
 def main(args=None) -> None:

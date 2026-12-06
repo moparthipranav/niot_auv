@@ -12,12 +12,13 @@ find_package(action_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/BinDetection.msg"
   "msg/TargetDetection.msg"
   "msg/TargetDetectionArray.msg"
   "msg/MotionSetpoint.msg"
   "msg/ControlStatus.msg"
-  "actions/ExecuteGuidance.action"
-  "actions/ExecutePayload.action"
+  "action/ExecuteGuidance.action"
+  "action/ExecutePayload.action"
   DEPENDENCIES std_msgs geometry_msgs action_msgs
 )
 

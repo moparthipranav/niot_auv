@@ -33,15 +33,19 @@ class LambdaCondition(py_trees.behaviour.Behaviour):
 
 
 class EnableControlLeaf(py_trees.behaviour.Behaviour):
-    """Wait for control server arming to finish, then enable /control/enable."""
+    """Wait for control server status & arming to finish, then enable /control/enable & /payload/enable."""
 
-    def __init__(self, node: Node, bb: dict, enable_pub) -> None:
+    def __init__(self, node: Node, bb: dict, enable_pub, payload_enable_pub) -> None:
         super().__init__(name="EnableControl")
         self._node = node
         self._bb = bb
         self._enable_pub = enable_pub
+        self._payload_enable_pub = payload_enable_pub
 
     def update(self) -> Status:
+        if not self._bb.get("control_status_received", False):
+            self._bb["active_stage"] = "WAIT_CONTROL_STATUS"
+            return Status.RUNNING
         if self._bb.get("control_status_text", "") == "Arming":
             self._bb["active_stage"] = "WAIT_ARMING"
             return Status.RUNNING
@@ -49,20 +53,27 @@ class EnableControlLeaf(py_trees.behaviour.Behaviour):
         msg = Bool()
         msg.data = True
         self._enable_pub.publish(msg)
+        self._payload_enable_pub.publish(msg)
+        if self._bb.get("mission_start_mono") is None:
+            self._bb["mission_start_mono"] = time.monotonic()
+        self._bb["mission_active"] = True
+        self._bb["last_enable_pub_mono"] = time.monotonic()
         return Status.SUCCESS
 
 
 class DisarmControlLeaf(py_trees.behaviour.Behaviour):
-    """Publish /control/enable = False once the mission completes."""
+    """Publish /control/enable = False and /payload/enable = False once the mission completes."""
 
     def __init__(
         self,
         enable_pub,
+        payload_enable_pub,
         bb: dict,
         completion_stage: str = "MISSION_COMPLETE",
     ) -> None:
         super().__init__(name="DisarmControl")
         self._enable_pub = enable_pub
+        self._payload_enable_pub = payload_enable_pub
         self._bb = bb
         self._completion_stage = completion_stage
 
@@ -70,6 +81,8 @@ class DisarmControlLeaf(py_trees.behaviour.Behaviour):
         msg = Bool()
         msg.data = False
         self._enable_pub.publish(msg)
+        self._payload_enable_pub.publish(msg)
+        self._bb["mission_active"] = False
         self._bb["active_stage"] = self._completion_stage
         return Status.SUCCESS
 
@@ -116,7 +129,11 @@ class BTPyTreesPlannerNode(Node):
             "vision_cache": {},
             "control_enabled": False,
             "control_fault": False,
+            "control_status_received": False,
             "control_status_text": "",
+            "mission_start_mono": None,
+            "mission_active": False,
+            "last_enable_pub_mono": 0.0,
             "mission_config": mission_cfg,
             "current_objective": objectives[0] if objectives else {},
             "active_stage": "INIT",
@@ -126,6 +143,7 @@ class BTPyTreesPlannerNode(Node):
         self.create_subscription(TargetDetectionArray, "/vision/targets", self._vision_cb, 10)
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_cb, 10)
         self._enable_pub = self.create_publisher(Bool, "/control/enable", 10)
+        self._payload_enable_pub = self.create_publisher(Bool, "/payload/enable", 10)
         self._status_pub = self.create_publisher(String, "/mission/status", 10)
 
         root = self._build_trees(objectives)
@@ -158,6 +176,7 @@ class BTPyTreesPlannerNode(Node):
         self._bb["last_vision_mono"] = received_mono
 
     def _ctrl_cb(self, msg: ControlStatus) -> None:
+        self._bb["control_status_received"] = True
         self._bb["control_enabled"] = bool(getattr(msg, "enabled", True))
         self._bb["control_fault"] = bool(getattr(msg, "fault", False))
         self._bb["control_status_text"] = str(getattr(msg, "status_msg", ""))
@@ -172,7 +191,10 @@ class BTPyTreesPlannerNode(Node):
         return True
 
     def _mission_time_left(self, bb: dict) -> bool:
-        return (time.monotonic() - self._start_mono) < self._total_timeout
+        start = bb.get("mission_start_mono")
+        if start is None:
+            return True
+        return (time.monotonic() - start) < self._total_timeout
 
     def _within_arena(self, bb: dict) -> bool:
         if not self._arena_cfg:
@@ -233,8 +255,6 @@ class BTPyTreesPlannerNode(Node):
             act_seq.add_child(servo)
         if obj.get("type") == "GATE" and obj.get("gate_pass"):
             act_seq.add_child(pass_gate)
-        if payload_required:
-            act_seq.add_child(payload)
 
         retry_act = py_trees.decorators.Retry(
             name=f"{obj_id}_Retry",
@@ -258,10 +278,18 @@ class BTPyTreesPlannerNode(Node):
             else:
                 obj_seq.add_children([transit, retry_act])
 
-        return py_trees.decorators.Timeout(
+        if payload_required:
+            # Payload runs once after alignment succeeds so timeouts never fire/drop twice
+            obj_seq.add_child(payload)
+
+        timeout_node = py_trees.decorators.Timeout(
             name=f"{obj_id}_Timeout",
             child=obj_seq,
             duration=timeout_sec,
+        )
+        return py_trees.decorators.FailureIsSuccess(
+            name=f"{obj_id}_SkipOnFail",
+            child=timeout_node,
         )
 
     def _build_trees(self, objectives: List[dict]) -> py_trees.behaviour.Behaviour:
@@ -283,11 +311,11 @@ class BTPyTreesPlannerNode(Node):
             emergency=False,
         )
         mission_seq.add_child(end_surface)
-        mission_seq.add_child(DisarmControlLeaf(self._enable_pub, self._bb))
+        mission_seq.add_child(DisarmControlLeaf(self._enable_pub, self._payload_enable_pub, self._bb))
 
         run_seq = py_trees.composites.Sequence(name="EnableAndRun", memory=True)
         run_seq.add_children([
-            EnableControlLeaf(self, self._bb, self._enable_pub),
+            EnableControlLeaf(self, self._bb, self._enable_pub, self._payload_enable_pub),
             mission_seq,
         ])
 
@@ -311,9 +339,11 @@ class BTPyTreesPlannerNode(Node):
             memory=True,
         )
         emergency_surface_seq.add_children([
+            LambdaCondition("WasMissionActive", self._bb, lambda bb: bool(bb.get("mission_active", False))),
             emergency_surface,
             DisarmControlLeaf(
                 self._enable_pub,
+                self._payload_enable_pub,
                 self._bb,
                 completion_stage="SAFETY_SURFACE_COMPLETE",
             ),
@@ -328,12 +358,22 @@ class BTPyTreesPlannerNode(Node):
         return root
 
     def _tick_tree(self) -> None:
+        if self._bb.get("mission_active", False):
+            now = time.monotonic()
+            if (now - self._bb.get("last_enable_pub_mono", 0.0)) >= 1.0:
+                en_msg = Bool()
+                en_msg.data = True
+                self._enable_pub.publish(en_msg)
+                self._payload_enable_pub.publish(en_msg)
+                self._bb["last_enable_pub_mono"] = now
+
         self._tree.tick()
+        start = self._bb.get("mission_start_mono") or self._start_mono
         msg = String()
         msg.data = json.dumps({
             "root_status": self._tree.root.status.name,
             "active_stage": self._bb.get("active_stage", ""),
-            "elapsed_sec": round(time.monotonic() - self._start_mono, 2),
+            "elapsed_sec": round(time.monotonic() - start, 2),
             "control_enabled": self._bb.get("control_enabled", False),
         })
         self._status_pub.publish(msg)
@@ -342,6 +382,8 @@ class BTPyTreesPlannerNode(Node):
         msg = Bool()
         msg.data = False
         self._enable_pub.publish(msg)
+        self._payload_enable_pub.publish(msg)
+        self._bb["mission_active"] = False
 
 
 def main(args=None) -> None:

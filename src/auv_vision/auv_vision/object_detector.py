@@ -7,6 +7,7 @@ from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 import cv2
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 import numpy as np
 import time
 from geometry_msgs.msg import Vector3
@@ -91,10 +92,10 @@ class ObjectDetectionSubscriber(Node):
         # Setting up the subscribers and the publishers.
         # Subscribe to incoming raw frames from camera_publisher node
         self.subscription_ = self.create_subscription(
-            Image, 
+            Image,
             '/camera/image_raw',
             self.image_callback,
-            10
+            qos_profile_sensor_data,
         )
         self.detections_publisher = self.create_publisher(
             String, '/vision/detections', 10

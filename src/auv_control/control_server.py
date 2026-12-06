@@ -15,22 +15,22 @@ NEUTRAL_PWM = 1500
 PWM_MIN = 1350
 PWM_MAX = 1750
 
-# Default 6x7 allocation matrix for NIOT SAVe AUV:
+# Default 6x6 allocation matrix for NIOT SAVe AUV (gripper T7 belongs to payload):
 # Rows: [Surge, Sway, Depth, Roll, Pitch, Yaw]
-# Cols: [T1(R_Horiz), T2(L_Horiz), T3(Front_V), T4(Rear_V), T5(L_Wing), T6(R_Wing), T7(Gripper)]
+# Cols: [T1(R_Horiz), T2(L_Horiz), T3(Front_V), T4(Rear_V), T5(L_Wing), T6(R_Wing)]
 DEFAULT_ALLOCATION_MATRIX = [
-    1.0,  1.0,  0.0,  0.0,  0.0,  0.0, 0.0,   # Surge
-    0.0,  0.0,  0.0,  0.0,  0.0,  0.0, 0.0,   # Sway
-    0.0,  0.0,  1.0,  1.0,  1.0,  1.0, 0.0,   # Depth / Heave
-    0.0,  0.0,  0.0,  0.0,  1.0, -1.0, 0.0,   # Roll
-    0.0,  0.0,  1.0, -1.0,  0.0,  0.0, 0.0,   # Pitch
-    -1.0, 1.0,  0.0,  0.0,  0.0,  0.0, 0.0,   # Yaw
+    1.0,  1.0,  0.0,  0.0,  0.0,  0.0,   # Surge
+    0.0,  0.0,  0.0,  0.0,  0.0,  0.0,   # Sway
+    0.0,  0.0,  1.0,  1.0,  1.0,  1.0,   # Depth / Heave
+    0.0,  0.0,  0.0,  0.0,  1.0, -1.0,   # Roll
+    0.0,  0.0,  1.0, -1.0,  0.0,  0.0,   # Pitch
+    -1.0, 1.0,  0.0,  0.0,  0.0,  0.0,   # Yaw
 ]
 
-DEFAULT_TRIMS = [0.0, 0.0, 107.0, 115.0, 60.0, 60.0, 0.0]
-DEFAULT_LIMITS_MIN = [1410, 1410, 1570, 1570, 1550, 1550, 1500]
-DEFAULT_LIMITS_MAX = [1590, 1590, 1640, 1640, 1600, 1600, 1500]
-DEFAULT_PINS = [27, 22, 12, 18, 4, 17, 6]
+DEFAULT_TRIMS = [0.0, 0.0, 107.0, 115.0, 60.0, 60.0]
+DEFAULT_LIMITS_MIN = [1410, 1410, 1570, 1570, 1550, 1550]
+DEFAULT_LIMITS_MAX = [1590, 1590, 1640, 1640, 1600, 1600]
+DEFAULT_PINS = [27, 22, 12, 18, 4, 17]
 
 
 def clamp(value: float, min_value: float, max_value: float) -> float:
@@ -108,7 +108,7 @@ class MotionControlServer(Node):
         self.declare_parameter("arm_wait_s", 8.0)
 
         # Thruster geometry & hardware parameters
-        self.declare_parameter("thruster_count", 7)
+        self.declare_parameter("thruster_count", 6)
         self.declare_parameter("allocation_matrix", DEFAULT_ALLOCATION_MATRIX)
         self.declare_parameter("vertical_thruster_indices", [2, 3, 4, 5])
         self.declare_parameter("horizontal_thruster_indices", [0, 1])
@@ -150,14 +150,16 @@ class MotionControlServer(Node):
 
         # 6-DOF PID gains (wrench units are PWM-us equivalents scaled through pinv(B))
         self.declare_parameter("gains.surge_kp", 120.0)
-        self.declare_parameter("gains.surge_ki", 0.0)
+        self.declare_parameter("gains.surge_ki", 15.0)
         self.declare_parameter("gains.surge_kd", 10.0)
+        self.declare_parameter("gains.surge_ff", 120.0)
         self.declare_parameter("gains.surge_i_max", 40.0)
         self.declare_parameter("gains.surge_max", 160.0)
 
         self.declare_parameter("gains.sway_kp", 120.0)
         self.declare_parameter("gains.sway_ki", 0.0)
         self.declare_parameter("gains.sway_kd", 10.0)
+        self.declare_parameter("gains.sway_ff", 0.0)
         self.declare_parameter("gains.sway_i_max", 40.0)
         self.declare_parameter("gains.sway_max", 160.0)
 
@@ -193,6 +195,7 @@ class MotionControlServer(Node):
         self._odom: Optional[Odometry] = None
         self._odom_time: Optional[float] = None
         self._last_mode: str = ""
+        self._sway_warned: bool = False
         self._last_loop_time: float = time.monotonic()
         self._start_time: float = self._last_loop_time
         self._armed: bool = self._arm_wait_s <= 0.0
@@ -254,6 +257,11 @@ class MotionControlServer(Node):
                 "Set thruster_count and a row-major 6 x thruster_count allocation_matrix."
             )
 
+        self._surge_ff = float(self.get_parameter("gains.surge_ff").value)
+        self._sway_ff = float(self.get_parameter("gains.sway_ff").value)
+        self._sway_actuated = (
+            self._allocation is not None and bool(np.any(np.abs(self._allocation[1, :]) > 1e-6))
+        )
         self._pids: Dict[str, PIDAxis] = {
             "surge": PIDAxis(
                 kp=float(self.get_parameter("gains.surge_kp").value),
@@ -538,8 +546,24 @@ class MotionControlServer(Node):
         pitch_err = 0.0 - measured_pitch
         roll_err = 0.0 - measured_roll
 
-        u_surge = self._pids["surge"].update(surge_err, measured_surge, dt)
-        u_sway = self._pids["sway"].update(sway_err, measured_sway, dt)
+        if abs(float(setpoint.vy_des)) > 1e-3 and not self._sway_actuated and not self._sway_warned:
+            self.get_logger().warning(
+                "Received non-zero vy_des but allocation_matrix sway row is all zeros; sway is ignored."
+            )
+            self._sway_warned = True
+
+        u_surge = clamp(
+            self._surge_ff * float(setpoint.vx_des)
+            + self._pids["surge"].update(surge_err, measured_surge, dt),
+            -self._pids["surge"].max_output,
+            self._pids["surge"].max_output,
+        )
+        u_sway = clamp(
+            self._sway_ff * float(setpoint.vy_des)
+            + self._pids["sway"].update(sway_err, measured_sway, dt),
+            -self._pids["sway"].max_output,
+            self._pids["sway"].max_output,
+        )
         u_depth = self._pids["depth"].update(depth_err, measured_heave, dt) if depth_active else 0.0
         u_roll = self._pids["roll"].update(roll_err, measured_roll_rate, dt) if (depth_active and self._use_roll_hold) else 0.0
         u_pitch = self._pids["pitch"].update(pitch_err, measured_pitch_rate, dt) if (depth_active and self._use_pitch_hold) else 0.0

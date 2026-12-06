@@ -89,6 +89,7 @@ def make_servo_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
         goal.timeout_sec = float(v_cfg.get("timeout_sec", 25.0))
         goal.pos_tolerance = float(v_cfg.get("pixel_err_tol_px", 20.0))
         goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
+        goal.hold_duration_sec = float(v_cfg.get("hold_duration_sec", 0.0))
         return goal
 
     return RosActionLeaf("ServoAlignTarget", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
@@ -121,12 +122,9 @@ def make_pass_gate_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf
         goal.timeout_sec = float(obj.get("timeout_sec", 40.0))
         goal.pos_tolerance = float(servo_cfg.get("pixel_err_tol_px", 22.0))
         goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 8.0)))
-        # Keep gate_pass distance/surge accessible on blackboard or action goal as needed
-        b["active_gate_pass"] = {
-            "clearance_dist_m": float(g_cfg.get("clearance_dist_m", 1.8)),
-            "pass_surge_mps": float(g_cfg.get("pass_surge_mps", 0.45)),
-            "pass_timeout_sec": float(g_cfg.get("pass_timeout_sec", 8.0)),
-        }
+        goal.clearance_dist_m = float(g_cfg.get("clearance_dist_m", 1.8))
+        goal.pass_surge_mps = float(g_cfg.get("pass_surge_mps", 0.45))
+        goal.pass_timeout_sec = float(g_cfg.get("pass_timeout_sec", 8.0))
         return goal
 
     return RosActionLeaf(

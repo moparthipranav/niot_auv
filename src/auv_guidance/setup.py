@@ -7,6 +7,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/auv_guidance"]),
         ("share/auv_guidance", ["package.xml"]),
+        ("share/auv_guidance/config", ["config/guidance_params.yaml"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
