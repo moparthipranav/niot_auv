@@ -14,9 +14,9 @@ bt_mission_planner:
       width_x_m: 20.0
       length_x_m: 25.0
       # Setting the boundaries so that the AUV does not collide with walls and operates safely
-      min_x_m: 0.5
+      min_x_m: -1.0
       max_x_m: 19.5
-      min_y_m: 0.5
+      min_y_m: -1.0
       max_y_m: 24.5
       safe_min_depth_m: 0.2
       safe_max_depth_m: 2.5

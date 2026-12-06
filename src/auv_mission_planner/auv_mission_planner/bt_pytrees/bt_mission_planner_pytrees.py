@@ -32,6 +32,20 @@ class LambdaCondition(py_trees.behaviour.Behaviour):
         return Status.SUCCESS if self._predicate(self._blackboard) else Status.FAILURE
 
 
+class WaitStartupLeaf(py_trees.behaviour.Behaviour):
+    """Hold root in RUNNING while waiting for initial odometry/health before mission starts."""
+
+    def __init__(self, bb: dict) -> None:
+        super().__init__(name="WaitSystemHealthy")
+        self._bb = bb
+
+    def update(self) -> Status:
+        if not self._bb.get("mission_active", False):
+            self._bb["active_stage"] = "WAIT_SYSTEM_HEALTH"
+            return Status.RUNNING
+        return Status.FAILURE
+
+
 class EnableControlLeaf(py_trees.behaviour.Behaviour):
     """Wait for control server status & arming to finish, then enable /control/enable & /payload/enable."""
 
@@ -339,7 +353,6 @@ class BTPyTreesPlannerNode(Node):
             memory=True,
         )
         emergency_surface_seq.add_children([
-            LambdaCondition("WasMissionActive", self._bb, lambda bb: bool(bb.get("mission_active", False))),
             emergency_surface,
             DisarmControlLeaf(
                 self._enable_pub,
@@ -353,8 +366,16 @@ class BTPyTreesPlannerNode(Node):
             child=emergency_surface_seq,
             policy=OneShotPolicy.ON_COMPLETION,
         )
+        emergency_branch = py_trees.composites.Sequence(
+            name="EmergencyBranch",
+            memory=False,
+        )
+        emergency_branch.add_children([
+            LambdaCondition("WasMissionActive", self._bb, lambda bb: bool(bb.get("mission_active", False))),
+            emergency_surface_once,
+        ])
         root = py_trees.composites.Selector(name="MissionOrSurface", memory=False)
-        root.add_children([guarded_mission, emergency_surface_once])
+        root.add_children([guarded_mission, emergency_branch, WaitStartupLeaf(self._bb)])
         return root
 
     def _tick_tree(self) -> None:
@@ -375,6 +396,8 @@ class BTPyTreesPlannerNode(Node):
             "active_stage": self._bb.get("active_stage", ""),
             "elapsed_sec": round(time.monotonic() - start, 2),
             "control_enabled": self._bb.get("control_enabled", False),
+            "system_healthy": self._system_healthy(self._bb),
+            "within_arena": self._within_arena(self._bb),
         })
         self._status_pub.publish(msg)
 
