@@ -29,6 +29,7 @@ setup(
             'torpedo_detection = auv_vision.torpedo_detection_node:main',
             'object_detector = auv_vision.object_detector:main',
             'classical_vision = auv_vision.classical_vision_node:main',
+            'yolo_vision = auv_vision.yolo_vision_node:main',
             'inference_client = auv_vision.inference_client:main',
         ],
     },

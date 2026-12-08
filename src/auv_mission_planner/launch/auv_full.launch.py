@@ -15,57 +15,28 @@ def generate_launch_description():
             get_package_share_directory("auv_mission_planner"),
             "mission_config.yaml",
         ),
-        description="Mission planner & guidance YAML configuration",
+        description="Mission planner YAML configuration",
     )
-    pi5_ip = DeclareLaunchArgument(
-        "pi5_ip",
-        default_value="192.168.10.2",
-        description="Raspberry Pi 5 IP address for PWM UDP forwarding",
-    )
-    sensor_udp_port = DeclareLaunchArgument(
-        "sensor_udp_port",
-        default_value="5005",
-        description="Local UDP port receiving INS/DVL/Bar30 from Pi 5",
-    )
-    pi5_pwm_port = DeclareLaunchArgument(
-        "pi5_pwm_port",
-        default_value="5006",
-        description="Remote Pi 5 UDP port receiving thruster PWMs",
-    )
-    launch_vision = DeclareLaunchArgument(
-        "launch_vision",
-        default_value="true",
-        description="Launch camera_publisher and object_detector nodes",
-    )
+    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
+    odom_udp_port = DeclareLaunchArgument("odom_udp_port", default_value="5005")
+    pi_cmd_port = DeclareLaunchArgument("pi_cmd_port", default_value="5006")
+    yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
+    yolo_conf = DeclareLaunchArgument("yolo_conf", default_value="0.45")
+    yolo_device = DeclareLaunchArgument("yolo_device", default_value="0")
+    launch_vision = DeclareLaunchArgument("launch_vision", default_value="true")
 
-    sensors_bridge = Node(
+    pi_bridge = Node(
         package="auv_navigation",
-        executable="auv_sensors",
-        name="auv_sensors_bridge",
+        executable="jetson_pi_bridge",
+        name="jetson_pi_bridge",
         output="screen",
         parameters=[
             {
-                "pi5_ip": LaunchConfiguration("pi5_ip"),
-                "sensor_udp_port": LaunchConfiguration("sensor_udp_port"),
-                "pi5_pwm_port": LaunchConfiguration("pi5_pwm_port"),
-                "forward_thruster_pwm": True,
+                "pi_ip": LaunchConfiguration("pi_ip"),
+                "odom_udp_port": LaunchConfiguration("odom_udp_port"),
+                "pi_cmd_port": LaunchConfiguration("pi_cmd_port"),
             }
         ],
-    )
-
-    odom_fusion = Node(
-        package="auv_navigation",
-        executable="odometry_fusion",
-        name="odometry_fusion",
-        output="screen",
-    )
-
-    control = Node(
-        package="auv_control",
-        executable="control_server",
-        name="motion_control_server",
-        output="screen",
-        parameters=[{"enable_hardware_pwm": False}],
     )
 
     guidance_config = os.path.join(
@@ -99,10 +70,17 @@ def generate_launch_description():
 
     detector = Node(
         package="auv_vision",
-        executable="classical_vision",
-        name="classical_vision_node",
+        executable="yolo_vision",
+        name="yolo_vision_node",
         output="screen",
         condition=IfCondition(LaunchConfiguration("launch_vision")),
+        parameters=[
+            {
+                "model_path": LaunchConfiguration("yolo_model_path"),
+                "conf_threshold": LaunchConfiguration("yolo_conf"),
+                "device": LaunchConfiguration("yolo_device"),
+            }
+        ],
     )
 
     planner = Node(
@@ -116,13 +94,14 @@ def generate_launch_description():
     return LaunchDescription(
         [
             mission_config,
-            pi5_ip,
-            sensor_udp_port,
-            pi5_pwm_port,
+            pi_ip,
+            odom_udp_port,
+            pi_cmd_port,
+            yolo_model_path,
+            yolo_conf,
+            yolo_device,
             launch_vision,
-            sensors_bridge,
-            odom_fusion,
-            control,
+            pi_bridge,
             guidance,
             payload,
             camera,

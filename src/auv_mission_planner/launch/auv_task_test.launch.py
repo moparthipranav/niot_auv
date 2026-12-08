@@ -25,7 +25,8 @@ def generate_launch_description():
         default_value="false",
         description="Skip TransitToPose and start directly with Acquire/Servo/Payload",
     )
-    pi5_ip = DeclareLaunchArgument("pi5_ip", default_value="192.168.10.2")
+    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
+    yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     launch_vision = DeclareLaunchArgument("launch_vision", default_value="true")
     launch_bin_detection = DeclareLaunchArgument("launch_bin_detection", default_value="false")
 
@@ -33,7 +34,8 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(pkg_share, "launch", "auv_base.launch.py")),
         launch_arguments={
             "mission_config": LaunchConfiguration("mission_config"),
-            "pi5_ip": LaunchConfiguration("pi5_ip"),
+            "pi_ip": LaunchConfiguration("pi_ip"),
+            "yolo_model_path": LaunchConfiguration("yolo_model_path"),
             "launch_vision": LaunchConfiguration("launch_vision"),
             "launch_bin_detection": LaunchConfiguration("launch_bin_detection"),
         }.items(),
@@ -58,7 +60,8 @@ def generate_launch_description():
             mission_config,
             objective_id,
             skip_transit,
-            pi5_ip,
+            pi_ip,
+            yolo_model_path,
             launch_vision,
             launch_bin_detection,
             base,

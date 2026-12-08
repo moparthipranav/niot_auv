@@ -5,7 +5,7 @@ package_name = "auv_navigation"
 setup(
     name=package_name,
     version="0.1.0",
-    py_modules=["auv_sensors", "odometry_fusion"],
+    py_modules=["auv_sensors", "odometry_fusion", "jetson_pi_bridge"],
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
@@ -20,6 +20,7 @@ setup(
         "console_scripts": [
             "auv_sensors = auv_sensors:main",
             "odometry_fusion = odometry_fusion:main",
+            "jetson_pi_bridge = jetson_pi_bridge:main",
         ],
     },
 )

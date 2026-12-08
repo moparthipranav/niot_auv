@@ -10,7 +10,8 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     pkg_share = get_package_share_directory("auv_mission_planner")
 
-    pi5_ip = DeclareLaunchArgument("pi5_ip", default_value="192.168.10.2")
+    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
+    yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     skip_transit = DeclareLaunchArgument(
         "skip_transit",
         default_value="false",
@@ -22,10 +23,11 @@ def generate_launch_description():
         launch_arguments={
             "objective_id": "marker_bin_drop",
             "skip_transit": LaunchConfiguration("skip_transit"),
-            "pi5_ip": LaunchConfiguration("pi5_ip"),
+            "pi_ip": LaunchConfiguration("pi_ip"),
+            "yolo_model_path": LaunchConfiguration("yolo_model_path"),
             "launch_vision": "true",
-            "launch_bin_detection": "true",
+            "launch_bin_detection": "false",
         }.items(),
     )
 
-    return LaunchDescription([pi5_ip, skip_transit, task_test])
+    return LaunchDescription([pi_ip, yolo_model_path, skip_transit, task_test])
