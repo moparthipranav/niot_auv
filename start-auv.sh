@@ -1,0 +1,34 @@
+#!/bin/bash
+set -e
+
+IMAGE="${1:-auv_software:jazzy}"
+CONTAINER_NAME="auv_ros2"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# Allow local Docker X11 display (safe to ignore if running headless over SSH)
+xhost +local:docker >/dev/null 2>&1 || true
+
+# Attach if already running; otherwise start fresh
+if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+    echo "Attaching to running container '$CONTAINER_NAME'..."
+    exec docker exec -it "$CONTAINER_NAME" bash
+fi
+
+EXTRA_MOUNTS=()
+if [ -d "$SCRIPT_DIR/models" ]; then
+    EXTRA_MOUNTS+=(-v "$SCRIPT_DIR/models:/models:ro")
+fi
+
+echo "Starting '$CONTAINER_NAME' from image '$IMAGE' (live-linked to $SCRIPT_DIR/src)..."
+exec docker run -it --rm \
+    --name "$CONTAINER_NAME" \
+    --network=host \
+    --privileged \
+    -v "$SCRIPT_DIR/src:/ws/src" \
+    "${EXTRA_MOUNTS[@]}" \
+    -v /dev:/dev \
+    -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
+    -e DISPLAY="${DISPLAY:-:0}" \
+    -e QT_X11_NO_MITSHM=1 \
+    -e ROS_DOMAIN_ID=42 \
+    "$IMAGE"

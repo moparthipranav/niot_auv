@@ -12,6 +12,10 @@ def generate_launch_description():
 
     pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
+    launch_yolo = DeclareLaunchArgument("launch_yolo", default_value="true")
+    use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="false")
+    inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
+    inference_port = DeclareLaunchArgument("inference_port", default_value="8765")
     skip_transit = DeclareLaunchArgument(
         "skip_transit",
         default_value="false",
@@ -26,8 +30,12 @@ def generate_launch_description():
             "pi_ip": LaunchConfiguration("pi_ip"),
             "yolo_model_path": LaunchConfiguration("yolo_model_path"),
             "launch_vision": "true",
+            "launch_yolo": LaunchConfiguration("launch_yolo"),
+            "use_remote_yolo": LaunchConfiguration("use_remote_yolo"),
+            "inference_host": LaunchConfiguration("inference_host"),
+            "inference_port": LaunchConfiguration("inference_port"),
             "launch_bin_detection": "false",
         }.items(),
     )
 
-    return LaunchDescription([pi_ip, yolo_model_path, skip_transit, task_test])
+    return LaunchDescription([pi_ip, yolo_model_path, launch_yolo, use_remote_yolo, inference_host, inference_port, skip_transit, task_test])

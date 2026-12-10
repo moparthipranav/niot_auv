@@ -23,7 +23,11 @@ def generate_launch_description():
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     yolo_conf = DeclareLaunchArgument("yolo_conf", default_value="0.45")
     yolo_device = DeclareLaunchArgument("yolo_device", default_value="0")
+    use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="false")
+    inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
+    inference_port = DeclareLaunchArgument("inference_port", default_value="8765")
     launch_vision = DeclareLaunchArgument("launch_vision", default_value="true")
+    launch_yolo = DeclareLaunchArgument("launch_yolo", default_value="true")
 
     pi_bridge = Node(
         package="auv_navigation",
@@ -73,12 +77,26 @@ def generate_launch_description():
         executable="yolo_vision",
         name="yolo_vision_node",
         output="screen",
-        condition=IfCondition(LaunchConfiguration("launch_vision")),
+        condition=IfCondition(LaunchConfiguration("launch_yolo")),
         parameters=[
             {
                 "model_path": LaunchConfiguration("yolo_model_path"),
                 "conf_threshold": LaunchConfiguration("yolo_conf"),
                 "device": LaunchConfiguration("yolo_device"),
+            }
+        ],
+    )
+
+    remote_detector = Node(
+        package="auv_vision",
+        executable="object_detector",
+        name="object_detector",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("use_remote_yolo")),
+        parameters=[
+            {
+                "inference_host": LaunchConfiguration("inference_host"),
+                "inference_port": LaunchConfiguration("inference_port"),
             }
         ],
     )
@@ -100,12 +118,17 @@ def generate_launch_description():
             yolo_model_path,
             yolo_conf,
             yolo_device,
+            use_remote_yolo,
+            inference_host,
+            inference_port,
             launch_vision,
+            launch_yolo,
             pi_bridge,
             guidance,
             payload,
             camera,
             detector,
+            remote_detector,
             planner,
         ]
     )

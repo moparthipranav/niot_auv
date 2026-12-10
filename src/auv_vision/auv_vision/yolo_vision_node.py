@@ -9,6 +9,7 @@ import cv2
 import rclpy
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import Vector3
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
@@ -25,7 +26,7 @@ class YoloVisionNode(Node):
         self.declare_parameter("model_path", "best.pt")
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("conf_threshold", 0.45)
-        self.declare_parameter("device", "0")
+        self.declare_parameter("device", "0", ParameterDescriptor(dynamic_typing=True))
         self.declare_parameter("imgsz", 640)
 
         model_path = str(self.get_parameter("model_path").value)
