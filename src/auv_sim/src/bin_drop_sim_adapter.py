@@ -38,13 +38,13 @@ class BinDropSimulationAdapter(Node):
         )
 
     def _thruster_cb(self, msg: Float64MultiArray) -> None:
-        if len(msg.data) != 7:
+        if len(msg.data) != 6:
             self.get_logger().error(
-                f"Expected 7 simulated thruster commands, received {len(msg.data)}"
+                f"Expected 6 simulated thruster commands, received {len(msg.data)}"
             )
             return
 
-        t1, t2, t3, t4, t5, t6, _ = msg.data
+        t1, t2, t3, t4, t5, t6 = msg.data
         cmd = Twist()
         cmd.linear.x = _clamp((t1 + t2) * self._surge_gain, -0.5, 0.5)
         cmd.linear.z = _clamp(

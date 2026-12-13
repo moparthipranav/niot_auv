@@ -53,7 +53,7 @@ class ObjectDetectionSubscriber(Node):
         # Declare the ROS parameters 
         self.declare_parameter('inference_host', '127.0.0.1')
         self.declare_parameter('inference_port', 8765)
-        self.declare_parameter('inference_timeout', 5.0)
+        self.declare_parameter('inference_timeout', 15.0)
         self.declare_parameter('jpeg_quality', 85)
         self.declare_parameter('real_buoy_width', 0.20) # Change this value later
         self.declare_parameter('real_bin_width', 0.0)

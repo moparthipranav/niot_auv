@@ -9,6 +9,10 @@ import struct
 import cv2
 import numpy as np
 
+# Compatibility shim for TensorRT / older tracker packages on NumPy >= 1.24
+if not hasattr(np, 'bool'):
+    np.bool = np.bool_
+
 
 HOST = '0.0.0.0'
 PORT = 8765

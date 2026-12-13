@@ -90,8 +90,8 @@ def generate_launch_description():
                 "arm_wait_s": 1.0,
                 "enable_hardware_pwm": False,
                 "use_trim": False,
-                "thruster_limits_min": [1350, 1350, 1350, 1350, 1350, 1350, 1500],
-                "thruster_limits_max": [1650, 1650, 1650, 1650, 1650, 1650, 1500],
+                "thruster_limits_min": [1350, 1350, 1350, 1350, 1350, 1350],
+                "thruster_limits_max": [1650, 1650, 1650, 1650, 1650, 1650],
             }
         ],
         output="screen",

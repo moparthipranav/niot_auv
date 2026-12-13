@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Raspberry Pi 4 autonomous odometry + 6-DOF PID + thruster control daemon.
 
+Integrates the pool-tested thruster control, trims, limits, gyro-yaw,
+DVL spin-freeze, depth ramping, rate-gated yaw PID, dynamic roll-priority
+sway, horizontal reverse scaling, and capsize recovery from
+auv_waypoint_gyro_fixed_v3_2.py / auv_step_trajectory_gyro_fixed_2.py.
+
 Runs purely on Python + numpy + pigpio (no ROS 2 needed on Pi 4):
 - Reads INS (/dev/ttyUSB1), DVL (/dev/ttyUSB0), and Bar30 (I2C)
-- Computes local 30 Hz odometry (x, y, z, roll, pitch, yaw, vx, vy, vz, gx, gy, gz)
-- Receives /guidance/setpoint and /control/enable over UDP from Jetson (port 5006)
-- Runs 6-DOF PID + 6x6 thruster allocation + trims + deadband + limits + ramp
+- Computes local 30 Hz odometry (gyro-integrated yaw + DVL spin-freeze)
+- Receives /guidance/setpoint and /control/enable over UDP from Jetson (:5006)
 - Drives pigpio ESC pins [27, 22, 12, 18, 4, 17] with 8 s arming & failsafe
-- Streams odometry + ControlStatus back to Jetson over UDP (port 5005)
+- Streams odometry + ControlStatus + PWMs back to Jetson over UDP (:5005)
 """
 import argparse
 import json
@@ -16,10 +20,7 @@ import signal
 import socket
 import threading
 import time
-from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
-
-import numpy as np
 
 INS_PORT = '/dev/ttyUSB1'
 DVL_PORT = '/dev/ttyUSB0'
@@ -34,33 +35,82 @@ NEUTRAL_PWM = 1500
 PWM_MIN = 1350
 PWM_MAX = 1750
 
-ALLOCATION_MATRIX = np.array([
-    [1.0,  1.0,  0.0,  0.0,  0.0,  0.0],   # Surge
-    [0.0,  0.0,  0.0,  0.0,  0.0,  0.0],   # Sway
-    [0.0,  0.0,  1.0,  1.0,  1.0,  1.0],   # Depth
-    [0.0,  0.0,  0.0,  0.0,  1.0, -1.0],   # Roll
-    [0.0,  0.0,  1.0, -1.0,  0.0,  0.0],   # Pitch
-    [-1.0, 1.0,  0.0,  0.0,  0.0,  0.0],   # Yaw
-], dtype=float)
-ALLOCATION_PINV = np.linalg.pinv(ALLOCATION_MATRIX)
-
-TRIMS_US = [0.0, 0.0, 107.0, 115.0, 60.0, 60.0]
-LIMITS_MIN = [1410, 1410, 1570, 1570, 1550, 1550]
-LIMITS_MAX = [1590, 1590, 1640, 1640, 1600, 1600]
+# Pool-tuned trims & asymmetric limits (from auv_waypoint_gyro_fixed_v3_2.py)
+TRIMS_US = [0.0, 0.0, 95.0, 95.0, 65.0, 60.0]
+LIMITS_MIN = [1350, 1350, 1420, 1420, 1400, 1400]
+LIMITS_MAX = [1640, 1640, 1640, 1640, 1625, 1625]
 VERT_INDICES = {2, 3, 4, 5}
 HORIZ_INDICES = {0, 1}
+HORIZ_REV_SCALE = 1.25  # T200 reverse thrust is ~78% of forward
 
 OUTPUT_DEADBAND_US = 2.0
 MIN_EFFECTIVE_US = 40.0
 DEADBAND_RANGE_US = 50.0
-MAX_PWM_STEP = 10
+MAX_PWM_STEP = 10  # 10 us/tick @ 30 Hz == 300 us/s (matches 30 us/tick @ 10 Hz)
+
+# Pool-tuned PID gains, thresholds, and caps (in deg / m / us)
+DEPTH_KP, DEPTH_KI, DEPTH_KD = 80.0, 12.0, 20.0
+DEPTH_I_MAX_US = 25.0
+DEPTH_THRESHOLD_M = 0.02
+DEPTH_I_ZONE_M = 0.12
+DEPTH_MAX_US = 70.0
+DESCENT_RATE_MPS = 0.15
+ASCENT_RATE_MPS = 0.10
+SURFACE_CUTOFF_M = 0.06
+
+YAW_KP, YAW_KI, YAW_KD = 5.0, 0.6, 2.2
+YAW_I_MAX_US = 12.0
+YAW_THRESHOLD_DEG = 2.0
+YAW_EXIT_DEG = 0.2
+YAW_I_ZONE_DEG = 8.0
+YAW_I_MAX_RATE_DPS = 4.0
+YAW_MAX_US = 70.0
+DVL_SPIN_FREEZE_DPS = 5.0
+
+PITCH_KP, PITCH_KD = 2.5, 0.5
+ASCENT_PITCH_KP = 4.5
+PITCH_THRESHOLD_DEG = 1.5
+PITCH_MAX_US = 70.0
+ASCENT_ATT_MAX_US = 75.0
+
+ROLL_KP, ROLL_KD = 2.5, 1.0
+ROLL_THRESHOLD_DEG = 1.5
+ROLL_EXIT_DEG = 0.75
+ROLL_SWAY_THRESHOLD_DEG = 4.0
+ROLL_SWAY_EXIT_DEG = 2.5
+ROLL_MAX_US = 70.0
+
+SURGE_FF_US_PER_MPS = 120.0
+SURGE_KP = 150.0
+SURGE_THRESHOLD_MPS = 0.01
+SURGE_MAX_US = 80.0
+
+SWAY_FF_US_PER_MPS = 120.0
+SWAY_KP, SWAY_KD = 90.0, 130.0
+SWAY_VEL_THRESHOLD_MPS = 0.02
+SWAY_MAX_US = 40.0
+
+DEPTH_SIGN = 1.0
+YAW_SIGN = 1.0
+PITCH_SIGN = -1.0
+ROLL_SIGN = -1.0
+SURGE_SIGN = 1.0
+SWAY_SIGN = 1.0
+
+CAPSIZE_ENTER_DEG = 90.0
+CAPSIZE_EXIT_DEG = 45.0
+CAPSIZE_ROLL_US = 100.0
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
-def normalize_angle(rad: float) -> float:
+def wrap180(angle_deg: float) -> float:
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
+
+def normalize_rad(rad: float) -> float:
     return (rad + math.pi) % (2.0 * math.pi) - math.pi
 
 
@@ -95,57 +145,28 @@ def nmea_valid(line: str) -> bool:
     return crc == expected
 
 
-@dataclass
-class PIDAxis:
-    kp: float
-    ki: float
-    kd: float
-    i_max: float
-    max_output: float
-    deadzone: float = 0.0
-    sign: float = 1.0
-    integral: float = 0.0
-
-    def reset(self) -> None:
-        self.integral = 0.0
-
-    def update(self, error: float, rate_meas: float, dt: float, rate_des: float = 0.0) -> float:
-        if abs(error) <= self.deadzone:
-            if abs(rate_des) <= 1e-6:
-                return 0.0
-            return clamp(self.sign * self.kd * (rate_des - rate_meas), -self.max_output, self.max_output)
-
-        if self.ki > 0.0 and dt > 0.0:
-            self.integral = clamp(self.integral + error * dt, -self.i_max, self.i_max)
-        else:
-            self.integral = 0.0
-
-        raw = self.sign * (self.kp * error + self.ki * self.integral + self.kd * (rate_des - rate_meas))
-        return clamp(raw, -self.max_output, self.max_output)
-
-
 class SharedState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.sensors: Dict[str, Tuple[float, list]] = {}
+        self.sensors: Dict[str, Tuple[int, list]] = {}
         self.enabled: bool = False
         self.setpoint: Optional[dict] = None
         self.setpoint_mono: Optional[float] = None
 
     def update_sensor(self, key: str, values: list) -> None:
         with self.lock:
-            self.sensors[key] = (time.monotonic(), values)
+            self.sensors[key] = (time.monotonic_ns(), values)
 
-    def get_sensor(self, key: str, max_age_s: float = SENSOR_TIMEOUT_S):
-        now = time.monotonic()
+    def get_sensor_with_ts(self, key: str, max_age_s: float = SENSOR_TIMEOUT_S):
+        now_ns = time.monotonic_ns()
         with self.lock:
             sample = self.sensors.get(key)
             if sample is None:
-                return None
-            t_mono, vals = sample
-            if (now - t_mono) > max_age_s:
-                return None
-            return list(vals)
+                return None, None
+            t_ns, vals = sample
+            if (now_ns - t_ns) / 1e9 > max_age_s:
+                return None, None
+            return list(vals), t_ns
 
     def update_command(self, pkt: dict) -> None:
         with self.lock:
@@ -253,26 +274,30 @@ def udp_cmd_listener(port: int, state: SharedState, stop: threading.Event) -> No
 
 def apply_deadband_comp(pwm_val: float) -> float:
     delta = pwm_val - NEUTRAL_PWM
-    if abs(delta) < OUTPUT_DEADBAND_US:
+    abs_d = abs(delta)
+    if abs_d < OUTPUT_DEADBAND_US:
         return float(NEUTRAL_PWM)
-    if abs(delta) < DEADBAND_RANGE_US:
-        scaled = MIN_EFFECTIVE_US + (abs(delta) / DEADBAND_RANGE_US) * (DEADBAND_RANGE_US - MIN_EFFECTIVE_US)
+    if abs_d < DEADBAND_RANGE_US:
+        span = max(1e-6, DEADBAND_RANGE_US - OUTPUT_DEADBAND_US)
+        scaled = MIN_EFFECTIVE_US + ((abs_d - OUTPUT_DEADBAND_US) / span) * (DEADBAND_RANGE_US - MIN_EFFECTIVE_US)
         return NEUTRAL_PWM + (scaled if delta > 0.0 else -scaled)
     return pwm_val
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Pi 4 Odometry + 6-DOF Control Daemon')
-    parser.add_argument('--jetson-ip', default='192.168.10.1', help='Jetson IP address')
+    parser = argparse.ArgumentParser(description='Pi 4 Pool-Tuned Odometry + Control Daemon')
+    parser.add_argument('--jetson-ip', default='192.168.10.1', help='Mission Planner Jetson IP')
     parser.add_argument('--odom-port', type=int, default=5005, help='UDP port to send odom/status to Jetson')
     parser.add_argument('--cmd-port', type=int, default=5006, help='UDP port to receive setpoints/enable')
     parser.add_argument('--rate-hz', type=float, default=30.0, help='Control & odometry rate')
     parser.add_argument('--arm-wait-s', type=float, default=8.0, help='ESC neutral arming time')
-    parser.add_argument('--negate-ins-yaw', action='store_true', help='Negate INS yaw for ENU frame')
+    parser.add_argument('--no-gyro-yaw', action='store_true', help='Use INS $PRDID yaw instead of integrated GyroZ')
+    parser.add_argument('--negate-ins-yaw', action='store_true', help='Negate yaw/GyroZ for ENU frame')
     parser.add_argument('--no-trim', action='store_true', help='Disable trims (air/bench test)')
     parser.add_argument('--dry-run', action='store_true', help='Disable pigpio hardware output')
     args = parser.parse_args()
 
+    use_gyro_yaw = not args.no_gyro_yaw
     state = SharedState()
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda s, f: stop.set())
@@ -301,16 +326,6 @@ def main() -> None:
     for t in threads:
         t.start()
 
-    pids = {
-        'surge': PIDAxis(120.0, 15.0, 10.0, 40.0, 160.0, deadzone=0.02, sign=1.0),
-        'sway': PIDAxis(120.0, 0.0, 10.0, 40.0, 160.0, deadzone=0.02, sign=1.0),
-        'depth': PIDAxis(320.0, 0.0, 80.0, 80.0, 280.0, deadzone=0.05, sign=1.0),
-        'roll': PIDAxis(286.5, 0.0, 57.3, 40.0, 140.0, deadzone=math.radians(3.0), sign=-1.0),
-        'pitch': PIDAxis(286.5, 0.0, 57.3, 40.0, 140.0, deadzone=math.radians(3.0), sign=-1.0),
-        'yaw': PIDAxis(286.5, 0.0, 68.8, 40.0, 160.0, deadzone=math.radians(2.0), sign=1.0),
-    }
-    surge_ff = 120.0
-
     tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     period = 1.0 / max(args.rate_hz, 1.0)
     start_mono = time.monotonic()
@@ -319,11 +334,32 @@ def main() -> None:
     current_pwms = [NEUTRAL_PWM] * len(PINS)
     write_pwms(current_pwms)
 
+    # Odometry & controller state
     pos_x, pos_y = 0.0, 0.0
     vx_est, vy_est, vz_est = 0.0, 0.0, 0.0
+    start_yaw_deg: Optional[float] = None
+    gyro_yaw_deg: Optional[float] = None
+    last_imu_ns: Optional[int] = None
+    last_dvl_ns: Optional[int] = None
     prev_depth: Optional[float] = None
     prev_depth_mono: Optional[float] = None
+    active_depth_sp: Optional[float] = None
+
+    depth_int = 0.0
+    yaw_int = 0.0
+    yaw_active = False
+    roll_latched = False
+    capsize_active = False
+    capsize_dir = 1
     last_mode = ''
+
+    def reset_controllers() -> None:
+        nonlocal depth_int, yaw_int, yaw_active, roll_latched, active_depth_sp
+        depth_int = 0.0
+        yaw_int = 0.0
+        yaw_active = False
+        roll_latched = False
+        active_depth_sp = None
 
     try:
         while not stop.is_set():
@@ -331,57 +367,89 @@ def main() -> None:
             dt = max(1e-3, now - last_mono)
             last_mono = now
 
-            att = state.get_sensor('INS_ATT')
-            imu = state.get_sensor('INS_IMU')
-            dvl = state.get_sensor('DVL')
-            bar = state.get_sensor('BAR30')
+            att, _ = state.get_sensor_with_ts('INS_ATT')
+            imu, imu_ns = state.get_sensor_with_ts('INS_IMU')
+            dvl, dvl_ns = state.get_sensor_with_ts('DVL')
+            bar, _ = state.get_sensor_with_ts('BAR30')
 
-            odom_valid = att is not None and bar is not None
+            gx = gy = gz = 0.0
+            if imu is not None:
+                gx, gy, gz = float(imu[0]), float(imu[1]), float(imu[2])
+                if args.negate_ins_yaw:
+                    gz = -gz
+                if imu_ns is not None and imu_ns != last_imu_ns:
+                    if last_imu_ns is not None and gyro_yaw_deg is not None:
+                        dt_imu = (imu_ns - last_imu_ns) / 1e9
+                        if 0.0 < dt_imu < 1.0:
+                            gyro_yaw_deg = (gyro_yaw_deg + gz * dt_imu) % 360.0
+                    last_imu_ns = imu_ns
+
+            cur_pitch = cur_roll = cur_yaw_deg = None
+            if att is not None:
+                cur_pitch, cur_roll, ins_yaw = float(att[0]), float(att[1]), float(att[2])
+                if args.negate_ins_yaw:
+                    ins_yaw = (-ins_yaw) % 360.0
+                if start_yaw_deg is None:
+                    start_yaw_deg = ins_yaw
+                    gyro_yaw_deg = ins_yaw
+                cur_yaw_deg = gyro_yaw_deg if (use_gyro_yaw and gyro_yaw_deg is not None) else ins_yaw
+
+                if not capsize_active and abs(cur_roll) > CAPSIZE_ENTER_DEG:
+                    capsize_active = True
+                    capsize_dir = 1 if cur_roll >= 0.0 else -1
+                    reset_controllers()
+                    print(f'[CAPSIZE] Roll={cur_roll:+.1f} deg -> self-righting')
+                elif capsize_active and abs(cur_roll) < CAPSIZE_EXIT_DEG:
+                    capsize_active = False
+                    reset_controllers()
+                    print(f'[CAPSIZE] Recovered (Roll={cur_roll:+.1f} deg)')
+            elif use_gyro_yaw and gyro_yaw_deg is not None:
+                cur_yaw_deg = gyro_yaw_deg
+
+            # Dead-reckon (x, y) with DVL spin-freeze during turns
+            dvl_ok = dvl is not None and bool(dvl[3])
+            if dvl is not None and dvl_ns is not None and dvl_ns != last_dvl_ns:
+                if last_dvl_ns is not None and dvl_ok and cur_yaw_deg is not None and abs(gz) <= DVL_SPIN_FREEZE_DPS:
+                    dt_dvl = (dvl_ns - last_dvl_ns) / 1e9
+                    if 0.0 < dt_dvl < 1.0:
+                        psi = math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0)))
+                        vx_b, vy_b = float(dvl[0]), float(dvl[1])
+                        pos_x += (vx_b * math.cos(psi) - vy_b * math.sin(psi)) * dt_dvl
+                        pos_y += (vx_b * math.sin(psi) + vy_b * math.cos(psi)) * dt_dvl
+                last_dvl_ns = dvl_ns
+
+            if dvl_ok:
+                vx_est, vy_est = float(dvl[0]), float(dvl[1])
+            else:
+                vx_est *= 0.85
+                vy_est *= 0.85
+
+            odom_valid = (cur_yaw_deg is not None) and (bar is not None)
             odom_pkt = None
+            cur_depth = None
             if odom_valid:
-                pitch = math.radians(float(att[0]))
-                roll = math.radians(float(att[1]))
-                yaw_deg = -float(att[2]) if args.negate_ins_yaw else float(att[2])
-                yaw = normalize_angle(math.radians(yaw_deg))
-
-                depth = float(bar[0])
+                cur_depth = float(bar[0])
                 if prev_depth is not None and prev_depth_mono is not None:
                     dt_d = now - prev_depth_mono
                     if dt_d > 1e-3:
-                        vz_est = 0.3 * ((depth - prev_depth) / dt_d) + 0.7 * vz_est
-                prev_depth = depth
+                        vz_est = 0.3 * ((cur_depth - prev_depth) / dt_d) + 0.7 * vz_est
+                prev_depth = cur_depth
                 prev_depth_mono = now
 
-                if imu is not None:
-                    gx = math.radians(float(imu[0]))
-                    gy = math.radians(float(imu[1]))
-                    gz_deg = -float(imu[2]) if args.negate_ins_yaw else float(imu[2])
-                    gz = math.radians(gz_deg)
-                else:
-                    gx = gy = gz = 0.0
-
-                if dvl is not None and bool(dvl[3]):
-                    vx_est, vy_est = float(dvl[0]), float(dvl[1])
-                else:
-                    vx_est *= 0.85
-                    vy_est *= 0.85
-
-                pos_x += (vx_est * math.cos(yaw) - vy_est * math.sin(yaw)) * dt
-                pos_y += (vx_est * math.sin(yaw) + vy_est * math.cos(yaw)) * dt
-
+                yaw_rad = normalize_rad(math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0))))
                 odom_pkt = {
                     'x': pos_x,
                     'y': pos_y,
-                    'z': depth,
-                    'roll': roll,
-                    'pitch': pitch,
-                    'yaw': yaw,
+                    'z': cur_depth,
+                    'roll': math.radians(cur_roll or 0.0),
+                    'pitch': math.radians(cur_pitch or 0.0),
+                    'yaw': yaw_rad,
                     'vx': vx_est,
                     'vy': vy_est,
                     'vz': vz_est,
-                    'gx': gx,
-                    'gy': gy,
-                    'gz': gz,
+                    'gx': math.radians(gx),
+                    'gy': math.radians(gy),
+                    'gz': math.radians(gz),
                 }
 
             with state.lock:
@@ -402,89 +470,193 @@ def main() -> None:
                     status_msg = 'Arming'
                 else:
                     armed = True
-                    print('[PWM] ESC arming wait complete.')
                     enabled_out = enabled
+                    print('[PWM] ESC arming wait complete.')
             else:
                 enabled_out = enabled
 
             if armed:
                 sp_fresh = sp is not None and sp_mono is not None and (now - sp_mono) < SETPOINT_TIMEOUT_S
-                if not enabled:
-                    for p in pids.values():
-                        p.reset()
+                if capsize_active:
+                    u_rec = -ROLL_SIGN * capsize_dir * CAPSIZE_ROLL_US
+                    next_pwms = [NEUTRAL_PWM, NEUTRAL_PWM, NEUTRAL_PWM, NEUTRAL_PWM,
+                                 int(clamp(NEUTRAL_PWM + u_rec, PWM_MIN, PWM_MAX)),
+                                 int(clamp(NEUTRAL_PWM - u_rec, PWM_MIN, PWM_MAX))]
+                    current_pwms = next_pwms
+                    write_pwms(current_pwms)
+                    status_msg = 'Capsize recovery'
+                elif not enabled:
+                    reset_controllers()
                     current_pwms = [NEUTRAL_PWM] * len(PINS)
                     write_pwms(current_pwms)
                     status_msg = 'Disabled'
                 elif not odom_valid:
-                    for p in pids.values():
-                        p.reset()
+                    reset_controllers()
                     current_pwms = [NEUTRAL_PWM] * len(PINS)
                     write_pwms(current_pwms)
                     fault = True
                     status_msg = 'Odometry timeout'
                 elif not sp_fresh:
-                    for p in pids.values():
-                        p.reset()
+                    reset_controllers()
                     current_pwms = [NEUTRAL_PWM] * len(PINS)
                     write_pwms(current_pwms)
                     fault = True
                     status_msg = 'Setpoint timeout'
                 elif not bool(sp.get('valid', False)):
-                    for p in pids.values():
-                        p.reset()
+                    reset_controllers()
                     current_pwms = [NEUTRAL_PWM] * len(PINS)
                     write_pwms(current_pwms)
                     fault = True
                     status_msg = 'Invalid setpoint'
                 elif active_mode.upper() in ('DISARM', 'STOP'):
-                    for p in pids.values():
-                        p.reset()
+                    reset_controllers()
                     current_pwms = [NEUTRAL_PWM] * len(PINS)
                     write_pwms(current_pwms)
                     status_msg = 'Stopped by mode'
                 else:
                     if active_mode != last_mode:
-                        for p in pids.values():
-                            p.reset()
+                        yaw_int = 0.0
                         last_mode = active_mode
 
-                    z_des = float(sp.get('z_des', 1.0))
-                    depth_active = not (
-                        active_mode.upper() == 'SURFACE_YAW'
-                        or (active_mode.upper() == 'SURFACE_OCTAGON' and z_des <= 0.05)
+                    tgt_z = max(0.0, float(sp.get('z_des', 1.0)))
+                    if active_depth_sp is None:
+                        active_depth_sp = cur_depth
+                    if active_depth_sp < tgt_z:
+                        active_depth_sp = min(tgt_z, active_depth_sp + DESCENT_RATE_MPS * dt)
+                    elif active_depth_sp > tgt_z:
+                        active_depth_sp = max(tgt_z, active_depth_sp - ASCENT_RATE_MPS * dt)
+
+                    surfaced_reached = (tgt_z <= SURFACE_CUTOFF_M and cur_depth <= SURFACE_CUTOFF_M)
+                    submerged_mode = (
+                        tgt_z > SURFACE_CUTOFF_M
+                        and active_mode.upper() != 'SURFACE_YAW'
                     )
+                    ascending_to_surface = (tgt_z <= SURFACE_CUTOFF_M and not surfaced_reached)
+                    pitch_ctrl_active = submerged_mode or ascending_to_surface
+                    roll_ctrl_active = submerged_mode or ascending_to_surface
+
                     use_trim = not args.no_trim
-                    h_trim = use_trim
-                    v_trim = use_trim and depth_active
+                    v_trim = use_trim and submerged_mode
 
-                    vx_des = float(sp.get('vx_des', 0.0))
+                    # 1. Depth PID with I-zone
+                    u_depth = 0.0
+                    if submerged_mode:
+                        depth_err = active_depth_sp - cur_depth
+                        if abs(depth_err) > DEPTH_THRESHOLD_M:
+                            if abs(tgt_z - cur_depth) <= DEPTH_I_ZONE_M:
+                                depth_int = clamp(depth_int + DEPTH_KI * depth_err * dt, -DEPTH_I_MAX_US, DEPTH_I_MAX_US)
+                            u_depth = clamp(
+                                DEPTH_SIGN * (DEPTH_KP * depth_err + depth_int - DEPTH_KD * vz_est),
+                                -DEPTH_MAX_US, DEPTH_MAX_US,
+                            )
+                        else:
+                            u_depth = clamp(DEPTH_SIGN * depth_int, -DEPTH_MAX_US, DEPTH_MAX_US)
+                    else:
+                        depth_int = 0.0
+
+                    # 2. Rate-gated Yaw PID with hysteresis
+                    u_yaw = 0.0
+                    yaw_des_deg = math.degrees(float(sp.get('yaw_des', 0.0)))
+                    yaw_cur_rel_deg = wrap180(cur_yaw_deg - (start_yaw_deg or 0.0))
+                    yaw_err_deg = wrap180(yaw_des_deg - yaw_cur_rel_deg)
+                    yaw_rate_des_dps = math.degrees(float(sp.get('yaw_rate_des', 0.0)))
+
+                    if abs(yaw_err_deg) > YAW_THRESHOLD_DEG or abs(yaw_rate_des_dps) > 1.0:
+                        yaw_active = True
+                    elif abs(yaw_err_deg) <= YAW_EXIT_DEG:
+                        yaw_active = False
+                        yaw_int *= 0.85
+
+                    if yaw_active:
+                        if abs(yaw_err_deg) <= YAW_I_ZONE_DEG and abs(yaw_rate_des_dps) <= 1.0:
+                            if yaw_err_deg * yaw_int < 0.0:
+                                yaw_int = 0.0
+                            if abs(gz) < YAW_I_MAX_RATE_DPS:
+                                yaw_int = clamp(yaw_int + YAW_KI * yaw_err_deg * dt, -YAW_I_MAX_US, YAW_I_MAX_US)
+                        else:
+                            yaw_int = 0.0
+                        u_yaw = clamp(
+                            YAW_SIGN * (YAW_KP * yaw_err_deg + yaw_int + YAW_KD * (yaw_rate_des_dps - gz)),
+                            -YAW_MAX_US, YAW_MAX_US,
+                        )
+
+                    # 3. Sway demand & Dynamic Roll-Priority on T5/T6
                     vy_des = float(sp.get('vy_des', 0.0))
-                    yaw_des = float(sp.get('yaw_des', 0.0))
-                    yaw_rate_des = float(sp.get('yaw_rate_des', 0.0))
+                    sway_needed = submerged_mode and (abs(vy_des) > SWAY_VEL_THRESHOLD_MPS)
+                    roll_enter = ROLL_SWAY_THRESHOLD_DEG if sway_needed else ROLL_THRESHOLD_DEG
+                    roll_exit = ROLL_SWAY_EXIT_DEG if sway_needed else ROLL_EXIT_DEG
 
-                    u_surge = clamp(surge_ff * vx_des + pids['surge'].update(vx_des - vx_est, vx_est, dt), -160.0, 160.0)
-                    u_sway = pids['sway'].update(vy_des - vy_est, vy_est, dt)
-                    u_depth = pids['depth'].update(z_des - depth, vz_est, dt) if depth_active else 0.0
-                    u_roll = pids['roll'].update(-roll, gx, dt) if depth_active else 0.0
-                    u_pitch = pids['pitch'].update(-pitch, gy, dt) if depth_active else 0.0
-                    u_yaw = pids['yaw'].update(normalize_angle(yaw_des - yaw), gz, dt, rate_des=yaw_rate_des)
+                    u_pitch = 0.0
+                    u_roll = 0.0
+                    roll_correcting = False
+                    if cur_pitch is not None and pitch_ctrl_active:
+                        pitch_err = 0.0 - cur_pitch
+                        if abs(pitch_err) > PITCH_THRESHOLD_DEG:
+                            p_kp = ASCENT_PITCH_KP if ascending_to_surface else PITCH_KP
+                            p_cap = ASCENT_ATT_MAX_US if ascending_to_surface else PITCH_MAX_US
+                            u_pitch = clamp(PITCH_SIGN * (p_kp * pitch_err - PITCH_KD * gy), -p_cap, p_cap)
 
-                    wrench = np.array([u_surge, u_sway, u_depth, u_roll, u_pitch, u_yaw], dtype=float)
-                    raw_deltas = ALLOCATION_PINV @ wrench
+                    if cur_roll is not None and roll_ctrl_active:
+                        roll_err = wrap180(0.0 - cur_roll)
+                        if abs(roll_err) > roll_enter:
+                            roll_latched = True
+                        elif abs(roll_err) <= roll_exit:
+                            roll_latched = False
+                        if roll_latched:
+                            roll_correcting = True
+                            r_cap = ASCENT_ATT_MAX_US if ascending_to_surface else ROLL_MAX_US
+                            u_roll = clamp(ROLL_SIGN * (ROLL_KP * roll_err - ROLL_KD * gx), -r_cap, r_cap)
+                    else:
+                        roll_latched = False
+
+                    # 4. Surge & Sway
+                    vx_des = float(sp.get('vx_des', 0.0))
+                    u_surge = 0.0
+                    if abs(vx_des) > SURGE_THRESHOLD_MPS or abs(vx_est) > SURGE_THRESHOLD_MPS:
+                        u_surge = clamp(
+                            SURGE_SIGN * (SURGE_FF_US_PER_MPS * vx_des + SURGE_KP * (vx_des - vx_est)),
+                            -SURGE_MAX_US, SURGE_MAX_US,
+                        )
+
+                    u_sway = 0.0
+                    if sway_needed and not roll_correcting:
+                        u_sway = clamp(
+                            SWAY_SIGN * (SWAY_FF_US_PER_MPS * vy_des + SWAY_KP * (vy_des - vy_est)),
+                            -SWAY_MAX_US, SWAY_MAX_US,
+                        )
+
+                    # 5. Pool-proven thruster mixing + 1.25x horizontal reverse scaling
+                    d1 = u_surge - u_yaw
+                    d2 = u_surge + u_yaw
+                    if d1 < 0.0:
+                        d1 *= HORIZ_REV_SCALE
+                    if d2 < 0.0:
+                        d2 *= HORIZ_REV_SCALE
+
+                    raw_pwms = [
+                        NEUTRAL_PWM + d1,
+                        NEUTRAL_PWM + d2,
+                        NEUTRAL_PWM + (TRIMS_US[2] if v_trim else 0.0) + u_depth + u_pitch,
+                        NEUTRAL_PWM + (TRIMS_US[3] if v_trim else 0.0) + u_depth - u_pitch,
+                        NEUTRAL_PWM + (TRIMS_US[4] if v_trim else 0.0) + u_depth + u_roll + u_sway,
+                        NEUTRAL_PWM + (TRIMS_US[5] if v_trim else 0.0) + u_depth - u_roll - u_sway,
+                    ]
 
                     next_pwms = list(current_pwms)
                     for i in range(len(PINS)):
-                        if i in VERT_INDICES and not depth_active:
+                        if i in VERT_INDICES and not roll_ctrl_active:
                             target_pwm = NEUTRAL_PWM
                         else:
-                            trim = TRIMS_US[i] if ((i in HORIZ_INDICES and h_trim) or (i in VERT_INDICES and v_trim)) else 0.0
-                            comp = apply_deadband_comp(NEUTRAL_PWM + trim + float(raw_deltas[i]))
+                            comp = apply_deadband_comp(raw_pwms[i])
                             rounded = int(round(comp))
                             if rounded <= LIMITS_MIN[i] or rounded >= LIMITS_MAX[i]:
                                 saturated = True
                             target_pwm = int(clamp(rounded, LIMITS_MIN[i], LIMITS_MAX[i]))
                         diff = target_pwm - next_pwms[i]
-                        next_pwms[i] = target_pwm if abs(diff) <= MAX_PWM_STEP else next_pwms[i] + (MAX_PWM_STEP if diff > 0 else -MAX_PWM_STEP)
+                        if abs(diff) <= MAX_PWM_STEP:
+                            next_pwms[i] = target_pwm
+                        else:
+                            next_pwms[i] += MAX_PWM_STEP if diff > 0 else -MAX_PWM_STEP
 
                     current_pwms = next_pwms
                     write_pwms(current_pwms)
