@@ -17,6 +17,7 @@ if not hasattr(np, 'bool'):
 HOST = '0.0.0.0'
 PORT = 8765
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
+CLIENT_TIMEOUT_S = 3.0  # drop a silent client, e.g. after the cable was unplugged
 
 
 def _receive_exact(sock, size):
@@ -115,6 +116,7 @@ class InferenceServer:
             while True:
                 client, address = server.accept()
                 print('Client connected: {}'.format(address), flush=True)
+                client.settimeout(CLIENT_TIMEOUT_S)
                 with client:
                     self.serve_client(client)
 

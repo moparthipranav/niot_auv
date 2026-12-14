@@ -328,6 +328,22 @@ class ObjectDetectionSubscriber(Node):
             det_msg.width_px = float(width_pixels)
             det_msg.height_px = float(height_pixels)
 
+            # Draw every detection, including those whose real size is not configured
+            cv2.rectangle(
+                annotated_frame, (int(x1), int(y1)), (int(x2), int(y2)),
+                (0, 255, 0), 2,
+            )
+            cv2.putText(
+                annotated_frame,
+                f"{det_msg.class_name} (class {class_id}) {confidence:.2f}",
+                (int(x1), max(20, int(y1) - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA
+            )
+
             real_width = (
                 self.real_bin_width
                 if mission_object == 'bin'
@@ -368,20 +384,17 @@ class ObjectDetectionSubscriber(Node):
                 f"Conf: {confidence:.2f} | "
                 f"Pixel: ({u:.1f}, {v:.1f}) | Camera XYZ: ({X:.3f}, {Y:.3f}, {Z:.3f}) m"
             )
-            cv2.rectangle(
-                annotated_frame, (int(x1), int(y1)), (int(x2), int(y2)),
-                (0, 255, 0), 2,
-            )
-            cv2.putText(
-                annotated_frame,
-                f"{class_name} {confidence:.2f} XYZ: ({X:.2f}, {Y:.2f}, {Z:.2f})m",
-                (int(x1), max(20, int(y1) - 10)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (0, 255, 255),
-                2,
-                cv2.LINE_AA
-            )
+            if self.real_widths.get(mission_object, 0.0) > 0.0:
+                cv2.putText(
+                    annotated_frame,
+                    f"XYZ: ({X:.2f}, {Y:.2f}, {Z:.2f})m",
+                    (int(x1), int(y2) + 18),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (0, 255, 255),
+                    2,
+                    cv2.LINE_AA
+                )
 
         self._refine_torpedo(cv_image, annotated_frame, targets_msg)
         self.targets_publisher.publish(targets_msg)
