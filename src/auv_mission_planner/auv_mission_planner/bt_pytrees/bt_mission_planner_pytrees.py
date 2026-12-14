@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from typing import Callable, List
 import yaml
@@ -41,7 +42,8 @@ class WaitStartupLeaf(py_trees.behaviour.Behaviour):
 
     def update(self) -> Status:
         if not self._bb.get("mission_active", False):
-            self._bb["active_stage"] = "WAIT_SYSTEM_HEALTH"
+            if not self._bb.get("abort_reason"):
+                self._bb["active_stage"] = "WAIT_SYSTEM_HEALTH"
             return Status.RUNNING
         return Status.FAILURE
 
@@ -110,6 +112,7 @@ class BTPyTreesPlannerNode(Node):
         self.declare_parameter("skip_transit", False)
         cfg_path = self.get_parameter("mission_config_path").get_parameter_value().string_value
         objective_id = self.get_parameter("objective_id").get_parameter_value().string_value.strip()
+        self._single_task = bool(objective_id)
         self._skip_transit = bool(self.get_parameter("skip_transit").value)
         cfg_root = self._load_config(cfg_path)
         planner_cfg = cfg_root.get("bt_mission_planner", {}).get("ros__parameters", {})
@@ -119,6 +122,7 @@ class BTPyTreesPlannerNode(Node):
         self._total_timeout = float(mission_cfg.get("total_timeout_sec", 300.0))
         self._tick_rate = float(mission_cfg.get("tick_rate_hz", 15.0))
         self._odom_state = float(mission_cfg.get("odom_state_timeout_sec", 0.5))
+        self._health_grace = float(mission_cfg.get("health_grace_sec", 2.0))
         self._vision_state = float(mission_cfg.get("vision_state_timeout_sec", 0.5))
         self._min_conf = float(
             cfg_root.get("guidance_servo_server", {})
@@ -147,7 +151,10 @@ class BTPyTreesPlannerNode(Node):
             "control_status_text": "",
             "mission_start_mono": None,
             "mission_active": False,
+            "abort_reason": "",
+            "unhealthy_since": None,
             "last_enable_pub_mono": 0.0,
+            "last_bin_pose": None,
             "mission_config": mission_cfg,
             "current_objective": objectives[0] if objectives else {},
             "active_stage": "INIT",
@@ -182,12 +189,33 @@ class BTPyTreesPlannerNode(Node):
             class_name = getattr(detection, "class_name", "")
             if class_name:
                 cache[class_name] = (detection, received_mono)
+                if class_name == "bin" and getattr(detection, "confidence", 0.0) >= self._min_conf:
+                    self._record_bin_pose(detection)
         self._bb["latest_targets"] = [
             detection
             for detection, seen_mono in cache.values()
             if (received_mono - seen_mono) <= self._vision_state
         ]
         self._bb["last_vision_mono"] = received_mono
+
+    def _record_bin_pose(self, detection) -> None:
+        odom = self._bb.get("latest_odom")
+        if odom is None:
+            return
+        p = odom.pose.pose.position
+        q = odom.pose.pose.orientation
+        yaw_rad = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        rel = getattr(detection, "relative_offset_body", None)
+        bx, by = float(p.x), float(p.y)
+        if rel is not None and float(rel.x) > 0.0:
+            bx += float(rel.x) * math.cos(yaw_rad) - float(rel.y) * math.sin(yaw_rad)
+            by += float(rel.x) * math.sin(yaw_rad) + float(rel.y) * math.cos(yaw_rad)
+        self._bb["last_bin_pose"] = {
+            "x": bx,
+            "y": by,
+            "z": float(p.z),
+            "yaw_deg": math.degrees(yaw_rad),
+        }
 
     def _ctrl_cb(self, msg: ControlStatus) -> None:
         self._bb["control_status_received"] = True
@@ -201,6 +229,35 @@ class BTPyTreesPlannerNode(Node):
         if last_odom is None or (now - last_odom) > self._odom_state:
             return False
         if bb["control_fault"]:
+            return False
+        return True
+
+    def _safe_to_run(self, bb: dict) -> bool:
+        """Safety guard. Once the mission has started, an abort is permanent."""
+        if bb["abort_reason"]:
+            return False
+
+        healthy = self._system_healthy(bb)
+        if not bb["mission_active"]:
+            return healthy
+
+        now = time.monotonic()
+        if healthy:
+            bb["unhealthy_since"] = None
+        elif bb["unhealthy_since"] is None:
+            bb["unhealthy_since"] = now
+
+        reason = ""
+        if not healthy and (now - bb["unhealthy_since"]) > self._health_grace:
+            reason = "SYSTEM_UNHEALTHY"
+        elif not self._mission_time_left(bb):
+            reason = "MISSION_TIMEOUT"
+        elif not self._within_arena(bb):
+            reason = "OUTSIDE_ARENA"
+
+        if reason:
+            bb["abort_reason"] = reason
+            self.get_logger().error(f"Mission aborted: {reason}")
             return False
         return True
 
@@ -224,16 +281,19 @@ class BTPyTreesPlannerNode(Node):
         max_z = float(self._arena_cfg.get("safe_max_depth_m", 1e6))
         return (min_x <= p.x <= max_x) and (min_y <= p.y <= max_y) and (p.z <= max_z)
 
-    def _target_visible(self, bb: dict) -> bool:
+    def _class_visible(self, bb: dict, target_class: str) -> bool:
         now = time.monotonic()
         last_vis = bb["last_vision_mono"]
         if last_vis is None or (now - last_vis) > self._vision_state:
             return False
-        target_class = bb.get("current_objective", {}).get("target_class", "")
         for det in bb.get("latest_targets", []):
             if getattr(det, "class_name", "") == target_class and getattr(det, "confidence", 0.0) >= self._min_conf:
                 return True
         return False
+
+    def _target_visible(self, bb: dict) -> bool:
+        target_class = bb.get("current_objective", {}).get("target_class", "")
+        return self._class_visible(bb, target_class)
 
     def _set_stage(self, obj: dict, stage: str):
         def _fn(bb: dict) -> None:
@@ -256,6 +316,78 @@ class BTPyTreesPlannerNode(Node):
         servo = make_servo_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO"))
         pass_gate = make_pass_gate_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PASS_GATE"))
         payload = make_payload_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:PAYLOAD"))
+
+        if obj.get("type") == "BIN_DROP":
+            bin_cls = obj.get("target_class", "bin")
+            marker_cls = obj.get("marker_class", "target_marker")
+
+            acquire_bin = py_trees.composites.Selector(name=f"{obj_id}_AcquireBin", memory=True)
+            acquire_bin.add_children([
+                LambdaCondition(f"{obj_id}_BinVisible", self._bb, lambda b, c=bin_cls: self._class_visible(b, c)),
+                make_search_leaf(
+                    self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH_BIN"),
+                    target_class_override=bin_cls, name="SearchForBin",
+                ),
+            ])
+            servo_bin = make_servo_leaf(
+                self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO_BIN"),
+                target_class_override=bin_cls, name="ServoAlignBin",
+            )
+            bin_stage = py_trees.composites.Sequence(name=f"{obj_id}_BinStage", memory=True)
+            bin_stage.add_children([acquire_bin, servo_bin])
+            retry_bin = py_trees.decorators.Retry(name=f"{obj_id}_RetryBin", child=bin_stage, num_failures=max_retries)
+
+            # If marker detection is lost, return to last remembered bin pose and re-search
+            return_to_bin = py_trees.composites.Sequence(name=f"{obj_id}_ReturnToLastBin", memory=True)
+            return_to_bin.add_children([
+                LambdaCondition(f"{obj_id}_HasLastBin", self._bb, lambda b: b.get("last_bin_pose") is not None),
+                make_transit_leaf(
+                    self, self._bb, self._set_stage(obj, f"{obj_id}:RETURN_LAST_BIN"),
+                    pose_bb_key="last_bin_pose", name="GoToLastBinPose",
+                ),
+            ])
+            recover_or_skip = py_trees.decorators.FailureIsSuccess(
+                name=f"{obj_id}_RecoverOrContinue", child=return_to_bin
+            )
+            recover_and_search_marker = py_trees.composites.Sequence(name=f"{obj_id}_RecoverMarker", memory=True)
+            recover_and_search_marker.add_children([
+                recover_or_skip,
+                make_search_leaf(
+                    self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH_MARKER"),
+                    target_class_override=marker_cls, pose_bb_key="last_bin_pose", name="SearchForMarker",
+                ),
+            ])
+            acquire_marker = py_trees.composites.Selector(name=f"{obj_id}_AcquireMarker", memory=True)
+            acquire_marker.add_children([
+                LambdaCondition(f"{obj_id}_MarkerVisible", self._bb, lambda b, c=marker_cls: self._class_visible(b, c)),
+                recover_and_search_marker,
+            ])
+            servo_marker = make_servo_leaf(
+                self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO_MARKER"),
+                target_class_override=marker_cls, pose_bb_key="last_bin_pose", name="ServoAlignMarker",
+            )
+            marker_stage = py_trees.composites.Sequence(name=f"{obj_id}_MarkerStage", memory=True)
+            marker_stage.add_children([acquire_marker, servo_marker])
+            retry_act = py_trees.decorators.Retry(name=f"{obj_id}_RetryMarker", child=marker_stage, num_failures=max_retries)
+
+            obj_seq = py_trees.composites.Sequence(name=f"{obj_id}_Seq", memory=True)
+            if self._skip_transit:
+                obj_seq.add_children([retry_bin, retry_act])
+            else:
+                obj_seq.add_children([transit, retry_bin, retry_act])
+
+            if payload_required:
+                obj_seq.add_child(payload)
+
+            timeout_node = py_trees.decorators.Timeout(
+                name=f"{obj_id}_Timeout",
+                child=obj_seq,
+                duration=timeout_sec,
+            )
+            return py_trees.decorators.FailureIsSuccess(
+                name=f"{obj_id}_SkipOnFail",
+                child=timeout_node,
+            )
 
         acquire_selector = py_trees.composites.Selector(name=f"{obj_id}_Acquire", memory=True)
         acquire_selector.add_children([
@@ -306,25 +438,49 @@ class BTPyTreesPlannerNode(Node):
             child=timeout_node,
         )
 
+    def _add_octagon_exit(self, mission_seq: py_trees.composites.Sequence) -> None:
+        """Travel to the octagon submerged, then rise vertically inside it."""
+        mission_cfg = self._bb["mission_config"]
+        wp = mission_cfg.get("octagon_waypoint", {"x": 10.0, "y": 24.0})
+        octagon = {
+            "id": "octagon",
+            "waypoint": {
+                "x": wp["x"],
+                "y": wp["y"],
+                "z": float(mission_cfg.get("default_cruise_depth", 1.0)),
+                "yaw_deg": wp.get("yaw_deg", 0.0),
+            },
+            "pos_tolerance_m": 0.3,
+            "timeout_sec": 120.0,
+        }
+        mission_seq.add_child(py_trees.decorators.FailureIsSuccess(
+            name="OctagonTransitBestEffort",
+            child=make_transit_leaf(self, self._bb, self._set_stage(octagon, "OCTAGON_TRANSIT")),
+        ))
+        mission_seq.add_child(make_surface_leaf(
+            self,
+            self._bb,
+            lambda bb: bb.update({"active_stage": "OCTAGON_SURFACE"}),
+            emergency=False,
+        ))
+
     def _build_trees(self, objectives: List[dict]) -> py_trees.behaviour.Behaviour:
-        guard_seq = py_trees.composites.Sequence(name="SafetyAndTimeGuard", memory=False)
-        guard_seq.add_children([
-            LambdaCondition("IsSystemHealthy", self._bb, self._system_healthy),
-            LambdaCondition("IsMissionTimeRemaining", self._bb, self._mission_time_left),
-            LambdaCondition("IsWithinArena", self._bb, self._within_arena),
-        ])
+        guard = LambdaCondition("IsSafeToRun", self._bb, self._safe_to_run)
 
         mission_seq = py_trees.composites.Sequence(name="MissionObjectives", memory=True)
         for obj in objectives:
             mission_seq.add_child(self._build_objective(obj))
 
-        end_surface = make_surface_leaf(
-            self,
-            self._bb,
-            lambda bb: bb.update({"active_stage": "OCTAGON_SURFACE"}),
-            emergency=False,
-        )
-        mission_seq.add_child(end_surface)
+        if self._single_task:
+            # Task tests surface where they finish instead of driving to the octagon
+            mission_seq.add_child(make_surface_leaf(
+                self,
+                self._bb,
+                lambda bb: bb.update({"active_stage": "SURFACE_IN_PLACE"}),
+                emergency=True,
+            ))
+        else:
+            self._add_octagon_exit(mission_seq)
         mission_seq.add_child(DisarmControlLeaf(self._enable_pub, self._payload_enable_pub, self._bb))
 
         run_seq = py_trees.composites.Sequence(name="EnableAndRun", memory=True)
@@ -340,7 +496,7 @@ class BTPyTreesPlannerNode(Node):
         )
 
         guarded_mission = py_trees.composites.Sequence(name="GuardedMission", memory=False)
-        guarded_mission.add_children([guard_seq, mission_oneshot])
+        guarded_mission.add_children([guard, mission_oneshot])
 
         emergency_surface = make_surface_leaf(
             self,
@@ -353,7 +509,9 @@ class BTPyTreesPlannerNode(Node):
             memory=True,
         )
         emergency_surface_seq.add_children([
-            emergency_surface,
+            py_trees.decorators.FailureIsSuccess(
+                name="DisarmEvenIfSurfaceFails", child=emergency_surface
+            ),
             DisarmControlLeaf(
                 self._enable_pub,
                 self._payload_enable_pub,

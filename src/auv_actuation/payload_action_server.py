@@ -7,7 +7,7 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Int32, Int32MultiArray
 
 from auv_interfaces.action import ExecutePayload
 from auv_interfaces.msg import ControlStatus
@@ -20,15 +20,17 @@ class PayloadActionServer(Node):
         self.declare_parameter("stabilize_duration_sec", 0.8)
         self.declare_parameter("actuate_pulse_sec", 0.6)
         self.declare_parameter("verify_duration_sec", 0.5)
-        self.declare_parameter("drop_marker_cmd", "DROP_MARKER")
-        self.declare_parameter("fire_torpedo_cmd", "FIRE_TORPEDO")
+        self.declare_parameter("gripper_neutral_pwm", 1500)
+        self.declare_parameter("gripper_drop_pwm", 1900)
+        self.declare_parameter("gripper_fire_pwm", 1100)
         self.declare_parameter("require_control_enabled", True)
 
         self._stabilize_sec = float(self.get_parameter("stabilize_duration_sec").value)
         self._pulse_sec = float(self.get_parameter("actuate_pulse_sec").value)
         self._verify_sec = float(self.get_parameter("verify_duration_sec").value)
-        self._drop_cmd_str = str(self.get_parameter("drop_marker_cmd").value)
-        self._fire_cmd_str = str(self.get_parameter("fire_torpedo_cmd").value)
+        self._neutral_pwm = int(self.get_parameter("gripper_neutral_pwm").value)
+        self._drop_pwm = int(self.get_parameter("gripper_drop_pwm").value)
+        self._fire_pwm = int(self.get_parameter("gripper_fire_pwm").value)
         self._require_ctrl_enabled = bool(self.get_parameter("require_control_enabled").value)
 
         self._cb_group = ReentrantCallbackGroup()
@@ -40,7 +42,11 @@ class PayloadActionServer(Node):
 
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_status_cb, 10, callback_group=self._cb_group)
         self.create_subscription(Bool, "/payload/enable", self._payload_enable_cb, 10, callback_group=self._cb_group)
-        self._m64_cmd_pub = self.create_publisher(String, "/m64/command", 10)
+        self._reported_gripper_pwm: Optional[int] = None
+        self.create_subscription(
+            Int32MultiArray, "/thrusters/pwm", self._pwm_echo_cb, 10, callback_group=self._cb_group
+        )
+        self._gripper_pwm_pub = self.create_publisher(Int32, "/gripper/pwm", 10)
 
         self._action_server = ActionServer(
             self,
@@ -55,6 +61,10 @@ class PayloadActionServer(Node):
     def _ctrl_status_cb(self, msg: ControlStatus) -> None:
         self._control_enabled = bool(msg.enabled)
         self._control_fault = bool(msg.fault)
+
+    def _pwm_echo_cb(self, msg: Int32MultiArray) -> None:
+        if len(msg.data) >= 7:  # 6 thrusters + gripper, as reported by the Pi
+            self._reported_gripper_pwm = int(msg.data[6])
 
     def _payload_enable_cb(self, msg: Bool) -> None:
         self._payload_armed = bool(msg.data)
@@ -75,10 +85,10 @@ class PayloadActionServer(Node):
         self.get_logger().info("Canceling active ExecutePayload goal")
         return CancelResponse.ACCEPT
 
-    def _publish_m64(self, cmd_str: str) -> None:
-        msg = String()
-        msg.data = cmd_str
-        self._m64_cmd_pub.publish(msg)
+    def _publish_gripper_pwm(self, pwm_us: int) -> None:
+        msg = Int32()
+        msg.data = int(pwm_us)
+        self._gripper_pwm_pub.publish(msg)
 
     def _execute_cb(self, goal_handle) -> ExecutePayload.Result:
         goal = goal_handle.request
@@ -86,11 +96,12 @@ class PayloadActionServer(Node):
         hold_timeout = float(goal.hold_timeout_sec) if goal.hold_timeout_sec > 0.0 else 5.0
 
         self.get_logger().info(f"Executing payload action {action_type}.")
-        cmd_payload = self._drop_cmd_str if action_type == "DROP_MARKER" else self._fire_cmd_str
+        target_pwm = self._drop_pwm if action_type == "DROP_MARKER" else self._fire_pwm
         start_mono = time.monotonic()
         actuate_sent = False
         actuate_sent_mono: Optional[float] = None
         verify_start_mono: Optional[float] = None
+        confirmed = False
 
         rate = self.create_rate(20.0)
 
@@ -150,12 +161,9 @@ class PayloadActionServer(Node):
                     fb.elapsed_sec = float(elapsed)
                     goal_handle.publish_feedback(fb)
                 elif not actuate_sent:
-                    self._publish_m64(cmd_payload)
-                    if action_type == "DROP_MARKER":
-                        self._marker_drops_done += 1
-                    else:
-                        self._torpedo_shots_done += 1
-                    self.get_logger().info(f"Published payload command {cmd_payload}.")
+                    self._reported_gripper_pwm = None
+                    self._publish_gripper_pwm(target_pwm)
+                    self.get_logger().info(f"Published gripper PWM {target_pwm} us for {action_type}.")
                     actuate_sent = True
                     actuate_sent_mono = now
                     fb = ExecutePayload.Feedback()
@@ -163,12 +171,20 @@ class PayloadActionServer(Node):
                     fb.elapsed_sec = float(elapsed)
                     goal_handle.publish_feedback(fb)
                 elif actuate_sent_mono is not None and (now - actuate_sent_mono) < self._pulse_sec:
+                    self._publish_gripper_pwm(target_pwm)  # repeat: UDP packets can be lost
+                    if not confirmed and self._reported_gripper_pwm == target_pwm:
+                        confirmed = True
+                        if action_type == "DROP_MARKER":
+                            self._marker_drops_done += 1
+                        else:
+                            self._torpedo_shots_done += 1
                     fb = ExecutePayload.Feedback()
                     fb.phase = "ACTUATING"
                     fb.elapsed_sec = float(elapsed)
                     goal_handle.publish_feedback(fb)
                 else:
                     if verify_start_mono is None:
+                        self._publish_gripper_pwm(self._neutral_pwm)
                         verify_start_mono = now
                     fb = ExecutePayload.Feedback()
                     fb.phase = "VERIFYING"
@@ -176,6 +192,12 @@ class PayloadActionServer(Node):
                     goal_handle.publish_feedback(fb)
 
                     if (now - verify_start_mono) >= self._verify_sec:
+                        if not confirmed:
+                            res = ExecutePayload.Result()
+                            res.success = False
+                            res.status_msg = "NOT_CONFIRMED_BY_PI"
+                            goal_handle.abort()
+                            return res
                         res = ExecutePayload.Result()
                         res.success = True
                         res.status_msg = f"COMPLETED_{action_type}"
@@ -188,6 +210,7 @@ class PayloadActionServer(Node):
                 rate.sleep()
 
         finally:
+            self._publish_gripper_pwm(self._neutral_pwm)
             self.destroy_rate(rate)
 
 

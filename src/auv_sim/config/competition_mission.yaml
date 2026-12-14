@@ -6,6 +6,7 @@ bt_mission_planner:
       odom_state_timeout_sec: 1.0
       vision_state_timeout_sec: 1.0
       surface_depth_m: 2.8
+      default_cruise_depth: 2.0
       octagon_waypoint: {x: 10.8, y: 6.5, z: 2.8, yaw_deg: 0.0}
     arena:
       min_x_m: -12.2

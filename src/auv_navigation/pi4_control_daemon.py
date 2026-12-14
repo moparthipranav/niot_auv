@@ -31,6 +31,7 @@ SENSOR_TIMEOUT_S = 0.5
 SETPOINT_TIMEOUT_S = 1.5
 
 PINS = [27, 22, 12, 18, 4, 17]
+GRIPPER_PIN = 6
 NEUTRAL_PWM = 1500
 PWM_MIN = 1350
 PWM_MAX = 1750
@@ -152,6 +153,7 @@ class SharedState:
         self.enabled: bool = False
         self.setpoint: Optional[dict] = None
         self.setpoint_mono: Optional[float] = None
+        self.gripper_pwm: int = NEUTRAL_PWM
 
     def update_sensor(self, key: str, values: list) -> None:
         with self.lock:
@@ -176,6 +178,8 @@ class SharedState:
             elif msg_type == 'setpoint':
                 self.setpoint = pkt
                 self.setpoint_mono = time.monotonic()
+            elif msg_type == 'gripper':
+                self.gripper_pwm = int(clamp(float(pkt.get('pwm', NEUTRAL_PWM)), 1000.0, 2000.0))
             elif 'enabled' in pkt:
                 self.enabled = bool(pkt['enabled'])
 
@@ -257,13 +261,26 @@ def udp_cmd_listener(port: int, state: SharedState, stop: threading.Event) -> No
     sock.bind(('0.0.0.0', port))
     sock.settimeout(0.1)
     print(f'[UDP] Listening for Jetson setpoints on 0.0.0.0:{port}')
+    last_en = None
+    last_grip = None
     try:
         while not stop.is_set():
             try:
-                data, _ = sock.recvfrom(4096)
+                data, addr = sock.recvfrom(4096)
                 pkt = json.loads(data.decode('utf-8'))
                 if isinstance(pkt, dict):
                     state.update_command(pkt)
+                    msg_type = pkt.get('type')
+                    if msg_type == 'enable':
+                        en_val = bool(pkt.get('enabled', False))
+                        if en_val != last_en:
+                            print(f'[RX {addr[0]}] enable={en_val}', flush=True)
+                            last_en = en_val
+                    elif msg_type == 'gripper':
+                        g_val = int(pkt.get('pwm', NEUTRAL_PWM))
+                        if g_val != last_grip:
+                            print(f'[RX {addr[0]}] gripper_pwm={g_val} us', flush=True)
+                            last_grip = g_val
             except socket.timeout:
                 continue
             except (ValueError, UnicodeDecodeError):
@@ -294,6 +311,7 @@ def main() -> None:
     parser.add_argument('--no-gyro-yaw', action='store_true', help='Use INS $PRDID yaw instead of integrated GyroZ')
     parser.add_argument('--negate-ins-yaw', action='store_true', help='Negate yaw/GyroZ for ENU frame')
     parser.add_argument('--no-trim', action='store_true', help='Disable trims (air/bench test)')
+    parser.add_argument('--fake-odom', action='store_true', help='Use fake bench odometry (no INS/DVL/Bar30 needed)')
     parser.add_argument('--dry-run', action='store_true', help='Disable pigpio hardware output')
     args = parser.parse_args()
 
@@ -311,18 +329,24 @@ def main() -> None:
         if not pi.connected:
             raise RuntimeError('pigpio daemon not running; start with sudo pigpiod')
 
-    def write_pwms(pwms: List[int]) -> None:
+    def write_pwms(pwms: List[int], gripper_pwm: int = NEUTRAL_PWM) -> None:
         if pi is None:
             return
         for gpio, pwm in zip(PINS, pwms):
             pi.set_servo_pulsewidth(gpio, int(clamp(pwm, PWM_MIN, PWM_MAX)))
+        pi.set_servo_pulsewidth(GRIPPER_PIN, int(clamp(gripper_pwm, 1000, 2000)))
 
     threads = [
-        threading.Thread(target=serial_reader, args=('INS', INS_PORT, state, stop), daemon=True),
-        threading.Thread(target=serial_reader, args=('DVL', DVL_PORT, state, stop), daemon=True),
-        threading.Thread(target=bar30_reader, args=(state, stop), daemon=True),
         threading.Thread(target=udp_cmd_listener, args=(args.cmd_port, state, stop), daemon=True),
     ]
+    if not args.fake_odom:
+        threads.extend([
+            threading.Thread(target=serial_reader, args=('INS', INS_PORT, state, stop), daemon=True),
+            threading.Thread(target=serial_reader, args=('DVL', DVL_PORT, state, stop), daemon=True),
+            threading.Thread(target=bar30_reader, args=(state, stop), daemon=True),
+        ])
+    else:
+        print('[BENCH] Running with --fake-odom (x=10.0, y=14.0, z=1.0, rpy=0)')
     for t in threads:
         t.start()
 
@@ -352,6 +376,7 @@ def main() -> None:
     capsize_active = False
     capsize_dir = 1
     last_mode = ''
+    last_print = 0.0
 
     def reset_controllers() -> None:
         nonlocal depth_int, yaw_int, yaw_active, roll_latched, active_depth_sp
@@ -367,95 +392,113 @@ def main() -> None:
             dt = max(1e-3, now - last_mono)
             last_mono = now
 
-            att, _ = state.get_sensor_with_ts('INS_ATT')
-            imu, imu_ns = state.get_sensor_with_ts('INS_IMU')
-            dvl, dvl_ns = state.get_sensor_with_ts('DVL')
-            bar, _ = state.get_sensor_with_ts('BAR30')
-
-            gx = gy = gz = 0.0
-            if imu is not None:
-                gx, gy, gz = float(imu[0]), float(imu[1]), float(imu[2])
-                if args.negate_ins_yaw:
-                    gz = -gz
-                if imu_ns is not None and imu_ns != last_imu_ns:
-                    if last_imu_ns is not None and gyro_yaw_deg is not None:
-                        dt_imu = (imu_ns - last_imu_ns) / 1e9
-                        if 0.0 < dt_imu < 1.0:
-                            gyro_yaw_deg = (gyro_yaw_deg + gz * dt_imu) % 360.0
-                    last_imu_ns = imu_ns
-
-            cur_pitch = cur_roll = cur_yaw_deg = None
-            if att is not None:
-                cur_pitch, cur_roll, ins_yaw = float(att[0]), float(att[1]), float(att[2])
-                if args.negate_ins_yaw:
-                    ins_yaw = (-ins_yaw) % 360.0
-                if start_yaw_deg is None:
-                    start_yaw_deg = ins_yaw
-                    gyro_yaw_deg = ins_yaw
-                cur_yaw_deg = gyro_yaw_deg if (use_gyro_yaw and gyro_yaw_deg is not None) else ins_yaw
-
-                if not capsize_active and abs(cur_roll) > CAPSIZE_ENTER_DEG:
-                    capsize_active = True
-                    capsize_dir = 1 if cur_roll >= 0.0 else -1
-                    reset_controllers()
-                    print(f'[CAPSIZE] Roll={cur_roll:+.1f} deg -> self-righting')
-                elif capsize_active and abs(cur_roll) < CAPSIZE_EXIT_DEG:
-                    capsize_active = False
-                    reset_controllers()
-                    print(f'[CAPSIZE] Recovered (Roll={cur_roll:+.1f} deg)')
-            elif use_gyro_yaw and gyro_yaw_deg is not None:
-                cur_yaw_deg = gyro_yaw_deg
-
-            # Dead-reckon (x, y) with DVL spin-freeze during turns
-            dvl_ok = dvl is not None and bool(dvl[3])
-            if dvl is not None and dvl_ns is not None and dvl_ns != last_dvl_ns:
-                if last_dvl_ns is not None and dvl_ok and cur_yaw_deg is not None and abs(gz) <= DVL_SPIN_FREEZE_DPS:
-                    dt_dvl = (dvl_ns - last_dvl_ns) / 1e9
-                    if 0.0 < dt_dvl < 1.0:
-                        psi = math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0)))
-                        vx_b, vy_b = float(dvl[0]), float(dvl[1])
-                        pos_x += (vx_b * math.cos(psi) - vy_b * math.sin(psi)) * dt_dvl
-                        pos_y += (vx_b * math.sin(psi) + vy_b * math.cos(psi)) * dt_dvl
-                last_dvl_ns = dvl_ns
-
-            if dvl_ok:
-                vx_est, vy_est = float(dvl[0]), float(dvl[1])
-            else:
-                vx_est *= 0.85
-                vy_est *= 0.85
-
-            odom_valid = (cur_yaw_deg is not None) and (bar is not None)
-            odom_pkt = None
-            cur_depth = None
-            if odom_valid:
-                cur_depth = float(bar[0])
-                if prev_depth is not None and prev_depth_mono is not None:
-                    dt_d = now - prev_depth_mono
-                    if dt_d > 1e-3:
-                        vz_est = 0.3 * ((cur_depth - prev_depth) / dt_d) + 0.7 * vz_est
-                prev_depth = cur_depth
-                prev_depth_mono = now
-
-                yaw_rad = normalize_rad(math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0))))
+            if args.fake_odom:
+                cur_pitch = 0.0
+                cur_roll = 0.0
+                cur_yaw_deg = 0.0
+                start_yaw_deg = 0.0
+                gx = gy = gz = 0.0
+                vx_est = vy_est = vz_est = 0.0
+                pos_x, pos_y = 10.0, 14.0
+                cur_depth = 1.0
+                odom_valid = True
                 odom_pkt = {
-                    'x': pos_x,
-                    'y': pos_y,
-                    'z': cur_depth,
-                    'roll': math.radians(cur_roll or 0.0),
-                    'pitch': math.radians(cur_pitch or 0.0),
-                    'yaw': yaw_rad,
-                    'vx': vx_est,
-                    'vy': vy_est,
-                    'vz': vz_est,
-                    'gx': math.radians(gx),
-                    'gy': math.radians(gy),
-                    'gz': math.radians(gz),
+                    'x': pos_x, 'y': pos_y, 'z': cur_depth,
+                    'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0,
+                    'vx': 0.0, 'vy': 0.0, 'vz': 0.0,
+                    'gx': 0.0, 'gy': 0.0, 'gz': 0.0,
                 }
+            else:
+                att, _ = state.get_sensor_with_ts('INS_ATT')
+                imu, imu_ns = state.get_sensor_with_ts('INS_IMU')
+                dvl, dvl_ns = state.get_sensor_with_ts('DVL')
+                bar, _ = state.get_sensor_with_ts('BAR30')
+
+                gx = gy = gz = 0.0
+                if imu is not None:
+                    gx, gy, gz = float(imu[0]), float(imu[1]), float(imu[2])
+                    if args.negate_ins_yaw:
+                        gz = -gz
+                    if imu_ns is not None and imu_ns != last_imu_ns:
+                        if last_imu_ns is not None and gyro_yaw_deg is not None:
+                            dt_imu = (imu_ns - last_imu_ns) / 1e9
+                            if 0.0 < dt_imu < 1.0:
+                                gyro_yaw_deg = (gyro_yaw_deg + gz * dt_imu) % 360.0
+                        last_imu_ns = imu_ns
+
+                cur_pitch = cur_roll = cur_yaw_deg = None
+                if att is not None:
+                    cur_pitch, cur_roll, ins_yaw = float(att[0]), float(att[1]), float(att[2])
+                    if args.negate_ins_yaw:
+                        ins_yaw = (-ins_yaw) % 360.0
+                    if start_yaw_deg is None:
+                        start_yaw_deg = ins_yaw
+                        gyro_yaw_deg = ins_yaw
+                    cur_yaw_deg = gyro_yaw_deg if (use_gyro_yaw and gyro_yaw_deg is not None) else ins_yaw
+
+                    if not capsize_active and abs(cur_roll) > CAPSIZE_ENTER_DEG:
+                        capsize_active = True
+                        capsize_dir = 1 if cur_roll >= 0.0 else -1
+                        reset_controllers()
+                        print(f'[CAPSIZE] Roll={cur_roll:+.1f} deg -> self-righting')
+                    elif capsize_active and abs(cur_roll) < CAPSIZE_EXIT_DEG:
+                        capsize_active = False
+                        reset_controllers()
+                        print(f'[CAPSIZE] Recovered (Roll={cur_roll:+.1f} deg)')
+                elif use_gyro_yaw and gyro_yaw_deg is not None:
+                    cur_yaw_deg = gyro_yaw_deg
+
+                # Dead-reckon (x, y) with DVL spin-freeze during turns
+                dvl_ok = dvl is not None and bool(dvl[3])
+                if dvl is not None and dvl_ns is not None and dvl_ns != last_dvl_ns:
+                    if last_dvl_ns is not None and dvl_ok and cur_yaw_deg is not None and abs(gz) <= DVL_SPIN_FREEZE_DPS:
+                        dt_dvl = (dvl_ns - last_dvl_ns) / 1e9
+                        if 0.0 < dt_dvl < 1.0:
+                            psi = math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0)))
+                            vx_b, vy_b = float(dvl[0]), float(dvl[1])
+                            pos_x += (vx_b * math.cos(psi) - vy_b * math.sin(psi)) * dt_dvl
+                            pos_y += (vx_b * math.sin(psi) + vy_b * math.cos(psi)) * dt_dvl
+                    last_dvl_ns = dvl_ns
+
+                if dvl_ok:
+                    vx_est, vy_est = float(dvl[0]), float(dvl[1])
+                else:
+                    vx_est *= 0.85
+                    vy_est *= 0.85
+
+                odom_valid = (cur_yaw_deg is not None) and (bar is not None)
+                odom_pkt = None
+                cur_depth = None
+                if odom_valid:
+                    cur_depth = float(bar[0])
+                    if prev_depth is not None and prev_depth_mono is not None:
+                        dt_d = now - prev_depth_mono
+                        if dt_d > 1e-3:
+                            vz_est = 0.3 * ((cur_depth - prev_depth) / dt_d) + 0.7 * vz_est
+                    prev_depth = cur_depth
+                    prev_depth_mono = now
+
+                    yaw_rad = normalize_rad(math.radians(wrap180(cur_yaw_deg - (start_yaw_deg or 0.0))))
+                    odom_pkt = {
+                        'x': pos_x,
+                        'y': pos_y,
+                        'z': cur_depth,
+                        'roll': math.radians(cur_roll or 0.0),
+                        'pitch': math.radians(cur_pitch or 0.0),
+                        'yaw': yaw_rad,
+                        'vx': vx_est,
+                        'vy': vy_est,
+                        'vz': vz_est,
+                        'gx': math.radians(gx),
+                        'gy': math.radians(gy),
+                        'gz': math.radians(gz),
+                    }
 
             with state.lock:
                 enabled = state.enabled
                 sp = dict(state.setpoint) if state.setpoint is not None else None
                 sp_mono = state.setpoint_mono
+                gripper_pwm = state.gripper_pwm if (armed and enabled) else NEUTRAL_PWM
 
             saturated = False
             fault = False
@@ -659,7 +702,7 @@ def main() -> None:
                             next_pwms[i] += MAX_PWM_STEP if diff > 0 else -MAX_PWM_STEP
 
                     current_pwms = next_pwms
-                    write_pwms(current_pwms)
+                    write_pwms(current_pwms, gripper_pwm)
 
             telemetry = {
                 'odom': odom_pkt,
@@ -670,9 +713,29 @@ def main() -> None:
                     'thruster_saturated': bool(saturated),
                     'status_msg': status_msg,
                 },
-                'pwms': current_pwms,
+                'pwms': current_pwms + [gripper_pwm],
             }
             tx_sock.sendto(json.dumps(telemetry).encode('utf-8'), (args.jetson_ip, args.odom_port))
+
+            if (now - last_print) >= 0.5:
+                if sp is not None:
+                    sp_str = (
+                        f"SP[{sp.get('mode', '')} v={bool(sp.get('valid', False))}] "
+                        f"vx={float(sp.get('vx_des', 0.0)):+.2f} vy={float(sp.get('vy_des', 0.0)):+.2f} "
+                        f"z={float(sp.get('z_des', 0.0)):.2f} "
+                        f"yaw={math.degrees(float(sp.get('yaw_des', 0.0))):+.1f}deg "
+                        f"yr={math.degrees(float(sp.get('yaw_rate_des', 0.0))):+.1f}dps"
+                    )
+                else:
+                    sp_str = 'SP[NONE]'
+                pwms_all = current_pwms + [gripper_pwm]
+                print(
+                    f"[{status_msg:16s} en={int(enabled_out)}] {sp_str} | "
+                    f"PWM T1={pwms_all[0]} T2={pwms_all[1]} T3={pwms_all[2]} "
+                    f"T4={pwms_all[3]} T5={pwms_all[4]} T6={pwms_all[5]} T7={pwms_all[6]}",
+                    flush=True,
+                )
+                last_print = now
 
             sleep_s = period - (time.monotonic() - now)
             if sleep_s > 0 and stop.wait(sleep_s):

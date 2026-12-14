@@ -13,7 +13,7 @@ import rclpy
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import Bool, Int32MultiArray
+from std_msgs.msg import Bool, Int32, Int32MultiArray
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint
 
@@ -55,6 +55,7 @@ class JetsonPiBridge(Node):
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.create_subscription(MotionSetpoint, "/guidance/setpoint", self._setpoint_cb, 10)
         self.create_subscription(Bool, "/control/enable", self._enable_cb, 10)
+        self.create_subscription(Int32, "/gripper/pwm", self._gripper_cb, 10)
 
         self._stop = threading.Event()
         self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -91,6 +92,12 @@ class JetsonPiBridge(Node):
         self._send_udp({
             "type": "enable",
             "enabled": bool(msg.data),
+        })
+
+    def _gripper_cb(self, msg: Int32) -> None:
+        self._send_udp({
+            "type": "gripper",
+            "pwm": int(msg.data),
         })
 
     def _rx_loop(self) -> None:

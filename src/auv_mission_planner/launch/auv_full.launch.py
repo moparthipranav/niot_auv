@@ -26,6 +26,8 @@ def generate_launch_description():
     use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="false")
     inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
     inference_port = DeclareLaunchArgument("inference_port", default_value="8765")
+    bin_class = DeclareLaunchArgument("bin_class", default_value="0")
+    target_marker_class = DeclareLaunchArgument("target_marker_class", default_value="1")
     launch_vision = DeclareLaunchArgument("launch_vision", default_value="true")
     launch_yolo = DeclareLaunchArgument("launch_yolo", default_value="true")
 
@@ -97,6 +99,8 @@ def generate_launch_description():
             {
                 "inference_host": LaunchConfiguration("inference_host"),
                 "inference_port": LaunchConfiguration("inference_port"),
+                "bin_class": LaunchConfiguration("bin_class"),
+                "target_marker_class": LaunchConfiguration("target_marker_class"),
             }
         ],
     )
@@ -121,6 +125,8 @@ def generate_launch_description():
             use_remote_yolo,
             inference_host,
             inference_port,
+            bin_class,
+            target_marker_class,
             launch_vision,
             launch_yolo,
             pi_bridge,

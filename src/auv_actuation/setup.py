@@ -10,6 +10,7 @@ setup(
     ],
     install_requires=["setuptools"],
     zip_safe=True,
+    extras_require={"test": ["pytest"]},
     entry_points={"console_scripts": [
         "payload_action_server = payload_action_server:main",
     ]},

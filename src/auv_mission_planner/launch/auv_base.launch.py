@@ -6,6 +6,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -26,6 +27,14 @@ def generate_launch_description():
     use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="false")
     inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
     inference_port = DeclareLaunchArgument("inference_port", default_value="8765")
+    bin_class = DeclareLaunchArgument("bin_class", default_value="0")
+    target_marker_class = DeclareLaunchArgument("target_marker_class", default_value="1")
+
+    video_source = DeclareLaunchArgument(
+        "video_source",
+        default_value="0",
+        description="Camera index, device path, or video file published on /camera/image_raw",
+    )
 
     launch_bridge = DeclareLaunchArgument("launch_bridge", default_value="true")
     launch_guidance = DeclareLaunchArgument("launch_guidance", default_value="true")
@@ -78,6 +87,8 @@ def generate_launch_description():
         name="camera_publisher",
         output="screen",
         condition=IfCondition(LaunchConfiguration("launch_vision")),
+        # Keep indices such as "0" as strings; the node declares a string parameter
+        parameters=[{"video_source": ParameterValue(LaunchConfiguration("video_source"), value_type=str)}],
     )
 
     detector = Node(
@@ -105,6 +116,8 @@ def generate_launch_description():
             {
                 "inference_host": LaunchConfiguration("inference_host"),
                 "inference_port": LaunchConfiguration("inference_port"),
+                "bin_class": LaunchConfiguration("bin_class"),
+                "target_marker_class": LaunchConfiguration("target_marker_class"),
             }
         ],
     )
@@ -129,6 +142,9 @@ def generate_launch_description():
             use_remote_yolo,
             inference_host,
             inference_port,
+            bin_class,
+            target_marker_class,
+            video_source,
             launch_bridge,
             launch_guidance,
             launch_payload,

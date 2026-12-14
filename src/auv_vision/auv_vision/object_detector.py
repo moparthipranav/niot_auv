@@ -7,6 +7,7 @@ from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 import cv2
 from rclpy.node import Node
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.qos import qos_profile_sensor_data
 import numpy as np
 import time
@@ -120,6 +121,10 @@ class ObjectDetectionSubscriber(Node):
                 self._declare_class_parameter('bin_class', 'bin'),
                 ('dropper_bin',),
             ),
+            'target_marker': self._class_aliases(
+                self._declare_class_parameter('target_marker_class', 'target_marker'),
+                ('x',),
+            ),
             'target': self._class_aliases(
                 self._declare_class_parameter('target_class', 'buoy'),
                 (
@@ -151,6 +156,7 @@ class ObjectDetectionSubscriber(Node):
                 ('marker', 'marker'),
                 ('gate', 'gate'),
                 ('bin', 'bin'),
+                ('target_marker', 'target_marker'),
                 ('target', 'target'),
                 ('torpedo', 'torpedo'),
             )
@@ -162,6 +168,9 @@ class ObjectDetectionSubscriber(Node):
             ),
             'bin': self.create_publisher(
                 Float32MultiArray, '/vision/bin_pose', 10
+            ),
+            'target_marker': self.create_publisher(
+                Float32MultiArray, '/vision/target_marker_pose', 10
             ),
             'target': self.create_publisher(
                 Float32MultiArray, '/vision/target_pose', 10
@@ -178,7 +187,7 @@ class ObjectDetectionSubscriber(Node):
         self.get_logger().info("Object Detection Node active and listening on '/camera/image_raw'. ")
 
     def _declare_class_parameter(self, name, default):
-        self.declare_parameter(name, default)
+        self.declare_parameter(name, default, ParameterDescriptor(dynamic_typing=True))
         return str(self.get_parameter(name).value).strip().lower()
 
     @staticmethod
@@ -227,6 +236,7 @@ class ObjectDetectionSubscriber(Node):
             'marker': 'marker',
             'gate': 'gate',
             'bin': 'bin',
+            'target_marker': 'target_marker',
             'target': 'buoy',
             'torpedo': 'torpedo_target',
         }
@@ -248,10 +258,19 @@ class ObjectDetectionSubscriber(Node):
             height_pixels = y2 - y1
             if width_pixels <= 0 or height_pixels <= 0:
                 continue
+            # TensorRT .engine files often have no label metadata, so the server may
+            # return '0', 'class0', 'class_0', or 'class 0' -> also match on numeric ID.
+            candidate_names = {
+                class_name,
+                str(class_id),
+                f'class{class_id}',
+                f'class_{class_id}',
+                f'class {class_id}',
+            }
             mission_object = next(
                 (
                     name for name, aliases in self.mission_class_names.items()
-                    if class_name in aliases
+                    if candidate_names & aliases
                 ),
                 None,
             )

@@ -2,7 +2,7 @@ bt_mission_planner:
   ros__parameters:
 
     mission:
-      total_timeout_sec: 300.0
+      total_timeout_sec: 600.0
       tick_rate_hz: 15.0
       odom_state_timeout_sec: 0.5
       vision_state_timeout_sec: 0.5
@@ -30,15 +30,15 @@ bt_mission_planner:
        waypoint: {x: 10.0, y: 5.0, z: 1.0, yaw_deg: 0.0} # setting the target waypoint
        pos_tolerance_m: 0.45
        yaw_tolerance_deg: 10.0
-       timeout_sec: 60.0
-       max_retries: 2
+       timeout_sec: 180.0
+       max_retries: 5
        search:
         pattern: "SWEEP"
         radius_m: 2.0
-        timeout_sec: 20.0
+        timeout_sec: 90.0
        servo:
         enabled: true
-        timeout_sec: 25.0
+        timeout_sec: 60.0
         hold_duration_sec: 0.0
         pixel_err_tol_px: 25.0
        payload:
@@ -51,21 +51,21 @@ bt_mission_planner:
        waypoint: { x: 15.0, y: 10.0, z: 1.0, yaw_deg: 0.0}
        pos_tolerance_m: 0.50
        yaw_tolerance_deg: 10.0
-       timeout_sec: 60.0
-       max_retries: 2
+       timeout_sec: 180.0
+       max_retries: 5
        search:
         pattern: "SWEEP"
         radius_m: 2.5
-        timeout_sec: 20.0
+        timeout_sec: 90.0
        servo:
         enabled: true
-        timeout_sec: 30.0
+        timeout_sec: 60.0
         hold_duration_sec: 1.0
         pixel_err_tol_px: 20.0
        gate_pass:
         clearance_dist_m: 1.8
         pass_surge_mps: 0.45
-        pass_timeout_sec: 8.0
+        pass_timeout_sec: 15.0
        payload:
         required: false
         action_type: "NONE"
@@ -73,24 +73,25 @@ bt_mission_planner:
      - id: "marker_bin_drop"
        type: "BIN_DROP"
        target_class: "bin"
+       marker_class: "target_marker"
        waypoint: { x: 10.0, y: 14.0, z: 1.0, yaw_deg: 0.0}
        pos_tolerance_m: 0.30
        yaw_tolerance_deg: 8.0
-       timeout_sec: 75.0
-       max_retries: 2
+       timeout_sec: 240.0
+       max_retries: 5
        search:
         pattern: "LAWNMOWER"
         radius_m: 2.5
-        timeout_sec: 25.0
+        timeout_sec: 120.0
        servo:
         enabled: true
-        timeout_sec: 30.0
+        timeout_sec: 60.0
         hold_duration_sec: 1.0
         pixel_err_tol_px: 20.0
        payload:
         required: true
         action_type: "DROP_MARKER"
-        hold_timeout_sec: 5.0
+        hold_timeout_sec: 10.0
 
      - id: "torpedo_target"
        type: "TORPEDO"
@@ -98,21 +99,21 @@ bt_mission_planner:
        waypoint: { x: 13.0, y: 18.0, z: 1.0, yaw_deg: 30.0}
        pos_tolerance_m: 0.35
        yaw_tolerance_deg: 6.0
-       timeout_sec: 75.0
-       max_retries: 2
+       timeout_sec: 240.0
+       max_retries: 5
        search:
         pattern: "SWEEP"
         radius_m: 2.0
-        timeout_sec: 20.0
+        timeout_sec: 120.0
        servo:
         enabled: true
-        timeout_sec: 25.0
+        timeout_sec: 60.0
         hold_duration_sec: 1.0
         pixel_err_tol_px: 18.0
        payload:
         required: true
         action_type: "FIRE_TORPEDO"
-        hold_timeout_sec: 5.0
+        hold_timeout_sec: 10.0
       
 guidance_servo_server: # converts the camera detections into smooth motion commands (vx, vy, z_des, yaw_des) for the control layer
   ros__parameters:

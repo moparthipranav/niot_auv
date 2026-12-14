@@ -2,6 +2,7 @@ guidance_servo_server:
   ros__parameters:
     loop_rate_hz: 30.0
     vision_coast_timeout_sec: 0.5
+    target_lost_timeout_sec: 3.0
     min_detection_confidence: 0.55
     default_cruise_depth_m: 1.0
     servo_hold_duration_sec: 0.8
@@ -14,13 +15,15 @@ guidance_servo_server:
       max_yaw_rate_dps: 25.0
       max_vertical_speed_mps: 0.25
     servo_gains:
-      kp_yaw_from_u: 0.04
+      kp_yaw_from_u: 0.002
       yaw_sign: -1.0
       yaw_lookahead_sec: 0.35
-      kp_sway_from_u: 0.0
+      kp_sway_from_u: 0.0015
+      sway_sign: 1.0
+      pixel_deadband_px: 8.0
       kp_surge_from_area_err: 0.0002
       kp_surge_from_v: 0.002
-      kp_z_from_v: 0.0
+      kp_z_from_v: 0.0015
       desired_target_area_px: 18000.0
       desired_area_buoy_px: 18000.0
       desired_area_gate_px: 35000.0

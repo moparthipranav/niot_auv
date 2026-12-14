@@ -24,19 +24,26 @@ def _guidance_result(result_msg) -> Status:
         return Status.SUCCESS
     return Status.FAILURE
 
-def make_transit_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+def make_transit_leaf(
+    node: Node,
+    bb: dict,
+    pre_tick_fn=None,
+    pose_bb_key: str = "",
+    name: str = "TransitToPose",
+) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:
         obj = b["current_objective"]
+        wp = (b.get(pose_bb_key) if pose_bb_key else None) or obj["waypoint"]
         goal = ExecuteGuidance.Goal()
         goal.mode = "TRANSIT_POSE"
-        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_pose = _make_pose_stamped(node, wp)
         goal.target_class = obj.get("target_class", "")
         goal.timeout_sec = float(obj.get("timeout_sec", 60.0))
         goal.pos_tolerance = float(obj.get("pos_tolerance_m", obj.get("pos_tolerance", 0.35)))
         goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
         return goal
 
-    return RosActionLeaf("TransitToPose", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+    return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
 
 def make_path_follow_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:
@@ -63,36 +70,52 @@ def make_path_follow_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLe
         pre_tick_fn,
     )
 
-def make_search_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+def make_search_leaf(
+    node: Node,
+    bb: dict,
+    pre_tick_fn=None,
+    target_class_override: str = "",
+    pose_bb_key: str = "",
+    name: str = "SearchForTarget",
+) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:
         obj = b["current_objective"]
         s_cfg = obj.get("search", {})
+        wp = (b.get(pose_bb_key) if pose_bb_key else None) or obj["waypoint"]
         goal = ExecuteGuidance.Goal()
         goal.mode = "SEARCH_SWEEP"
-        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
-        goal.target_class = obj.get("target_class", "")
+        goal.target_pose = _make_pose_stamped(node, wp)
+        goal.target_class = target_class_override or obj.get("target_class", "")
         goal.timeout_sec = float(s_cfg.get("timeout_sec", obj.get("timeout_sec", 30.0)))
         goal.pos_tolerance = float(s_cfg.get("radius_m", obj.get("pos_tolerance_m", 2.0)))
         goal.yaw_tolerance = math.radians(15.0)
         return goal
 
-    return RosActionLeaf("SearchForTarget", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+    return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
 
-def make_servo_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
+def make_servo_leaf(
+    node: Node,
+    bb: dict,
+    pre_tick_fn=None,
+    target_class_override: str = "",
+    pose_bb_key: str = "",
+    name: str = "ServoAlignTarget",
+) -> RosActionLeaf:
     def build_goal(b:dict) -> ExecuteGuidance.Goal:
         obj = b["current_objective"]
         v_cfg = obj.get("servo", {})
+        wp = (b.get(pose_bb_key) if pose_bb_key else None) or obj["waypoint"]
         goal = ExecuteGuidance.Goal()
         goal.mode = "VISUAL_SERVO"
-        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
-        goal.target_class = obj.get("target_class", "")
+        goal.target_pose = _make_pose_stamped(node, wp)
+        goal.target_class = target_class_override or obj.get("target_class", "")
         goal.timeout_sec = float(v_cfg.get("timeout_sec", 25.0))
         goal.pos_tolerance = float(v_cfg.get("pixel_err_tol_px", 20.0))
         goal.yaw_tolerance = math.radians(float(obj.get("yaw_tolerance_deg", 10.0)))
         goal.hold_duration_sec = float(v_cfg.get("hold_duration_sec", 0.0))
         return goal
 
-    return RosActionLeaf("ServoAlignTarget", node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+    return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
 
 def make_payload_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecutePayload.Goal:

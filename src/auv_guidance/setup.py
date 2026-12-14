@@ -11,6 +11,7 @@ setup(
     ],
     install_requires=["setuptools"],
     zip_safe=True,
+    extras_require={"test": ["pytest"]},
     entry_points={"console_scripts": [
         "guidance_servo_server = guidance_servo_server:main",
     ]},
