@@ -6,9 +6,22 @@ bt_mission_planner:
       tick_rate_hz: 15.0
       odom_state_timeout_sec: 0.5
       vision_state_timeout_sec: 0.5
+      dvl_lost_abort_sec: 15.0 # The Pi stops surge/sway at once on DVL loss; the mission aborts if lock is not back by then
+      # Objectives stop when the time left equals: distance to octagon / speed + fixed (turning, finishing a drop, looking for the octagon, surfacing)
+      octagon_reserve_speed_mps: 0.35
+      octagon_reserve_fixed_sec: 75.0
       default_cruise_depth: 1.0
       surface_depth_m: 0.05 # The target depth that the mission planner sets when the AUV is surfacing
       octagon_waypoint: {x: 10.0, y: 24.0, z: 0.05, yaw_deg: 0.0}
+      # Confirm the octagon by camera and surface under its measured position. If it is never seen,
+      # the AUV surfaces at octagon_waypoint. Needs an octagon class in the YOLO model and
+      # real_octagon_width in guidance_params.yaml. Delete this block to switch the check off.
+      octagon_check:
+        camera: "front"
+        target_class: "octagon"
+        min_sightings: 5
+        max_correction_m: 3.0 # ignore sightings further than this from octagon_waypoint
+        look_timeout_sec: 30.0 # one turn on the spot, only if not seen on the way
     
     arena: 
       width_x_m: 20.0
@@ -26,6 +39,7 @@ bt_mission_planner:
     objectives:
      - id: "buoy_approach"
        type: "BUOY"
+       camera: "front" # sent to YOLO only while this objective is running
        target_class: "buoy"
        waypoint: {x: 10.0, y: 5.0, z: 1.0, yaw_deg: 0.0} # setting the target waypoint
        pos_tolerance_m: 0.45
@@ -41,12 +55,16 @@ bt_mission_planner:
         timeout_sec: 60.0
         hold_duration_sec: 0.0
         pixel_err_tol_px: 25.0
+       touch: # drive into the buoy, detect contact, back off
+        enabled: true
+        timeout_sec: 45.0
        payload:
         required: false
         action_type: "NONE"
 
      - id: "gate_pass"
        type: "GATE"
+       camera: "front" # sent to YOLO only while this objective is running
        target_class: "gate"
        waypoint: { x: 15.0, y: 10.0, z: 1.0, yaw_deg: 0.0}
        pos_tolerance_m: 0.50
@@ -72,6 +90,7 @@ bt_mission_planner:
 
      - id: "marker_bin_drop"
        type: "BIN_DROP"
+       camera: "bottom" # sent to YOLO only while this objective is running
        target_class: "bin"
        marker_class: "target_marker"
        waypoint: { x: 10.0, y: 14.0, z: 1.0, yaw_deg: 0.0}
@@ -95,6 +114,7 @@ bt_mission_planner:
 
      - id: "torpedo_target"
        type: "TORPEDO"
+       camera: "front" # sent to YOLO only while this objective is running
        target_class: "torpedo_target"
        waypoint: { x: 13.0, y: 18.0, z: 1.0, yaw_deg: 30.0}
        pos_tolerance_m: 0.35
@@ -110,6 +130,11 @@ bt_mission_planner:
         timeout_sec: 60.0
         hold_duration_sec: 1.0
         pixel_err_tol_px: 18.0
+       shot: # square up to the board and fire only within the limits in guidance_params.yaml
+        enabled: true
+        aim_class: "heart"
+        timeout_sec: 60.0
+        hold_duration_sec: 1.0
        payload:
         required: true
         action_type: "FIRE_TORPEDO"

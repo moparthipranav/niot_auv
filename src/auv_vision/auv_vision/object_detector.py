@@ -14,6 +14,8 @@ import time
 from geometry_msgs.msg import Vector3
 from std_msgs.msg import Bool, Float32MultiArray, String
 from auv_interfaces.msg import TargetDetection, TargetDetectionArray
+from auv_vision.active_camera import ActiveCamera
+from auv_vision.heart_detection import board_turn, find_board, find_heart
 from auv_vision.inference_client import InferenceClient, InferenceError
 
 # Camera Parameters
@@ -58,15 +60,31 @@ class ObjectDetectionSubscriber(Node):
         self.declare_parameter('jpeg_quality', 85)
         self.declare_parameter('real_buoy_width', 0.20) # Change this value later
         self.declare_parameter('real_bin_width', 0.0)
+        self.declare_parameter('real_gate_width', 0.0)
+        self.declare_parameter('real_torpedo_width', 0.0)
+        self.declare_parameter('real_heart_width', 0.0)
+        self.declare_parameter('real_octagon_width', 0.0)
         self.declare_parameter('fx', 620.5)
         self.declare_parameter('fy', 618.7)
         self.declare_parameter('cx', 320.0)
         self.declare_parameter('cy', 240.0)
 
+        # True: use the camera named on /vision/active_camera, and stay idle until one is named
+        self.declare_parameter('use_active_camera', False)
+
         # Retrieve the parameter values
         real_buoy_width = self.get_parameter('real_buoy_width').value
         self.real_buoy_width = float(real_buoy_width)
         self.real_bin_width = float(self.get_parameter('real_bin_width').value)
+        # Offsets in metres are published only for objects whose real width is known
+        self.real_widths = {
+            'target': self.real_buoy_width,
+            'bin': self.real_bin_width,
+            **{
+                name: float(self.get_parameter(f'real_{name}_width').value)
+                for name in ('gate', 'torpedo', 'heart', 'octagon')
+            },
+        }
         fx = self.get_parameter('fx').value
         fy = self.get_parameter('fy').value
         cx = self.get_parameter('cx').value
@@ -78,6 +96,14 @@ class ObjectDetectionSubscriber(Node):
             self.get_logger().warning(
                 'Set real_bin_width to publish a calibrated YOLO bin range; '
                 'classical bin measurements come from bin_detection.'
+            )
+
+        unmeasured = [n for n in ('gate', 'torpedo', 'octagon') if self.real_widths[n] <= 0]
+        if self.get_parameter('use_active_camera').value and unmeasured:
+            self.get_logger().warning(
+                'Real width not set for: ' + ', '.join(unmeasured) + '. Without it the bar height '
+                'and distance, torpedo range and octagon position are not measured. Set '
+                'real_<name>_width in guidance_params.yaml.'
             )
 
         # Initialize the cv bridge
@@ -92,12 +118,16 @@ class ObjectDetectionSubscriber(Node):
 
         # Setting up the subscribers and the publishers.
         # Subscribe to incoming raw frames from camera_publisher node
-        self.subscription_ = self.create_subscription(
-            Image,
-            '/camera/image_raw',
-            self.image_callback,
-            qos_profile_sensor_data,
-        )
+        self.active_camera = None
+        if self.get_parameter('use_active_camera').value:
+            self.active_camera = ActiveCamera(self, self.image_callback)
+        else:
+            self.subscription_ = self.create_subscription(
+                Image,
+                '/camera/image_raw',
+                self.image_callback,
+                qos_profile_sensor_data,
+            )
         self.detections_publisher = self.create_publisher(
             String, '/vision/detections', 10
         )
@@ -147,6 +177,13 @@ class ObjectDetectionSubscriber(Node):
                 self._declare_class_parameter('torpedo_class', 'torpedo'),
                 ('torpedo_target', 'cutout'),
             ),
+            'heart': self._class_aliases(
+                self._declare_class_parameter('heart_class', 'heart'),
+                ('heart_cutout',),
+            ),
+            'octagon': self._class_aliases(
+                self._declare_class_parameter('octagon_class', 'octagon'), (),
+            ),
         }
         self.found_publishers = {
             mission_object: self.create_publisher(
@@ -184,7 +221,10 @@ class ObjectDetectionSubscriber(Node):
         self.previous_frame_time = time.perf_counter()
         self.smoothed_fps = 0.0
 
-        self.get_logger().info("Object Detection Node active and listening on '/camera/image_raw'. ")
+        self.get_logger().info("Object Detection Node active, waiting for "
+            + ("a camera on '/vision/active_camera'." if self.active_camera
+               else "images on '/camera/image_raw'.")
+        )
 
     def _declare_class_parameter(self, name, default):
         self.declare_parameter(name, default, ParameterDescriptor(dynamic_typing=True))
@@ -239,6 +279,8 @@ class ObjectDetectionSubscriber(Node):
             'target_marker': 'target_marker',
             'target': 'buoy',
             'torpedo': 'torpedo_target',
+            'heart': 'heart',
+            'octagon': 'octagon',
         }
 
         # Keep depth, camera coordinates, mission selection and ROS publishing local.
@@ -283,11 +325,13 @@ class ObjectDetectionSubscriber(Node):
             det_msg.err_u_px = float(u - (frame_width / 2.0))
             det_msg.err_v_px = float(v - (frame_height / 2.0))
             det_msg.area_px = float(width_pixels * height_pixels)
+            det_msg.width_px = float(width_pixels)
+            det_msg.height_px = float(height_pixels)
 
             real_width = (
                 self.real_bin_width
                 if mission_object == 'bin'
-                else self.real_buoy_width
+                else self.real_widths.get(mission_object) or self.real_buoy_width
             )
             if not math.isfinite(real_width) or real_width <= 0:
                 targets_msg.detections.append(det_msg)
@@ -297,7 +341,13 @@ class ObjectDetectionSubscriber(Node):
                 targets_msg.detections.append(det_msg)
                 continue
             X, Y, Z = self.transform.image_to_camera(u, v, depth)
-            det_msg.relative_offset_body = Vector3(x=float(Z), y=float(-X), z=float(-Y))
+            if self.real_widths.get(mission_object, 0.0) <= 0.0:
+                pass  # real size unknown, so a range would be wrong
+            elif self.active_camera is not None and self.active_camera.name == 'bottom':
+                # Looking down: the top of the image is forward, depth is below the vehicle
+                det_msg.relative_offset_body = Vector3(x=float(-Y), y=float(-X), z=float(-Z))
+            else:
+                det_msg.relative_offset_body = Vector3(x=float(Z), y=float(-X), z=float(-Y))
             targets_msg.detections.append(det_msg)
             norm_x = (u - frame_width / 2.0) / (frame_width / 2.0)
             norm_y = (v - frame_height / 2.0) / (frame_height / 2.0)
@@ -333,6 +383,7 @@ class ObjectDetectionSubscriber(Node):
                 cv2.LINE_AA
             )
 
+        self._refine_torpedo(cv_image, annotated_frame, targets_msg)
         self.targets_publisher.publish(targets_msg)
 
         for mission_object, publisher in self.found_publishers.items():
@@ -374,6 +425,55 @@ class ObjectDetectionSubscriber(Node):
         self.debug_publisher.publish(debug_msg)
 
         # Write methods to send data to the Mission planner (Action server and client model)
+
+    def _refine_torpedo(self, image, annotated, targets):
+        """Find the heart inside the torpedo board and measure the board's angle."""
+        def best(name):
+            found = [d for d in targets.detections if d.class_name == name]
+            return max(found, key=lambda d: d.confidence, default=None)
+
+        board = best('torpedo_target')
+        if board is None:
+            return
+        half_w, half_h = board.width_px / 2.0, board.height_px / 2.0
+        box = (
+            board.center_u_px - half_w, board.center_v_px - half_h,
+            board.center_u_px + half_w, board.center_v_px + half_h,
+        )
+        corners = find_board(image, box)
+        if corners is not None:
+            board.has_yaw = True
+            board.yaw_rad = board_turn(corners, self.transform.fx, self.transform.cx)
+            cv2.polylines(annotated, [corners.astype(int)], True, (255, 0, 0), 2)
+
+        heart = best('heart')
+        if heart is None:
+            outline = find_heart(image, box)
+            if outline is None:
+                return
+            x, y, width, height = outline
+            heart = TargetDetection()
+            heart.class_name = 'heart'
+            heart.confidence = board.confidence
+            heart.center_u_px = float(x + width / 2.0)
+            heart.center_v_px = float(y + height / 2.0)
+            heart.err_u_px = float(heart.center_u_px - image.shape[1] / 2.0)
+            heart.err_v_px = float(heart.center_v_px - image.shape[0] / 2.0)
+            heart.width_px, heart.height_px = float(width), float(height)
+            heart.area_px = float(width * height)
+            targets.detections.append(heart)
+            cv2.rectangle(annotated, (x, y), (x + width, y + height), (255, 0, 255), 2)
+        heart.has_yaw, heart.yaw_rad = board.has_yaw, board.yaw_rad
+        # The heart is cut into the board, so both are at the same range
+        distance = board.relative_offset_body.x
+        if distance <= 0.0 and self.real_widths['heart'] > 0.0:
+            distance = self.transform.estimate_depth(self.real_widths['heart'], heart.width_px)
+        if distance > 0.0:
+            x, y, z = self.transform.image_to_camera(heart.center_u_px, heart.center_v_px, distance)
+            heart.relative_offset_body = Vector3(x=float(z), y=float(-x), z=float(-y))
+        else:
+            # Range unknown: judge closeness by the board's size, as the approach did
+            heart.area_px = board.area_px
 
 def main(args=None):
     rclpy.init(args=args)

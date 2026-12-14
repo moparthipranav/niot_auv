@@ -117,6 +117,23 @@ def make_servo_leaf(
 
     return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
 
+def make_final_stage_leaf(
+    node: Node, bb: dict, pre_tick_fn, mode: str, config_key: str, target_class: str, name: str,
+) -> RosActionLeaf:
+    """TOUCH_TARGET, ALIGN_SHOT or LOOK_AROUND. Their limits are in guidance_params.yaml."""
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        cfg = obj.get(config_key, {})
+        goal = ExecuteGuidance.Goal()
+        goal.mode = mode
+        goal.target_pose = _make_pose_stamped(node, obj["waypoint"])
+        goal.target_class = target_class
+        goal.timeout_sec = float(cfg.get("timeout_sec", 45.0))
+        goal.hold_duration_sec = float(cfg.get("hold_duration_sec", 1.0))
+        return goal
+
+    return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
+
 def make_payload_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecutePayload.Goal:
         obj = b["current_objective"]
@@ -183,6 +200,7 @@ def make_surface_leaf(
             name_timeout = 45.0
         else:
             wp = mission.get("octagon_waypoint", {"x": 10.0, "y": 24.0, "yaw_deg": 0.0})
+            wp = {**wp, **(b.get("octagon_seen_at") or {})}
             waypoint = {
                 "x": float(wp.get("x", 10.0)),
                 "y": float(wp.get("y", 24.0)),

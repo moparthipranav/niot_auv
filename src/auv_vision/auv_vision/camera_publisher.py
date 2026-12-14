@@ -14,13 +14,19 @@ class CameraPublisher(Node):
         self.declare_parameter('video_source', '0')
         self.declare_parameter('publish_rate', 30.0) # publishes 30 frames per second
 
+        self.declare_parameter('image_topic', '/camera/image_raw')
+        self.declare_parameter('frame_id', 'camera_link')
+
         source = self.get_parameter('video_source').value
         if source.isdecimal():
             source = int(source)
         rate = self.get_parameter('publish_rate').value
 
-        # Creating a publisher node on the topic '/camera/image_raw' with queue_size 10 which limits the amount of messages queued messages if the receiver is not accepting them
-        self.publisher_ = self.create_publisher(Image, '/camera/image_raw', 10)
+        image_topic = self.get_parameter('image_topic').value
+        self.frame_id = self.get_parameter('frame_id').value
+
+        # Creating a publisher node on the image topic with queue_size 10 which limits the amount of messages queued messages if the receiver is not accepting them
+        self.publisher_ = self.create_publisher(Image, image_topic, 10)
 
         # Initialize the OpenCV capture device and CvBridge (prefer V4L2 for camera indices/devices)
         if isinstance(source, int) or str(source).startswith('/dev/video'):
@@ -37,7 +43,7 @@ class CameraPublisher(Node):
         
         timer_period = 1.0 / rate
         self.timer = self.create_timer(timer_period, self.timer_callback)
-        self.get_logger().info(f"Camera Publisher initialized. Publishing at {rate} FPS on '/camera/image_raw'...")
+        self.get_logger().info(f"Camera Publisher initialized. Publishing at {rate} FPS on '{image_topic}'...")
     
     def timer_callback(self):   # Creates the message and publishes it.
         ret, frame = self.cap.read()
@@ -50,7 +56,7 @@ class CameraPublisher(Node):
         # Converting Opencv numpy arrays into ros2/Image format as ros follows a strict message interface. (Check if you need to add the interface details in the package.xml, setup.config or setup.py files)
         ros_image_msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8') # color or pixel depth conversion. bgr8 will give color image with blue-green-red color order
         ros_image_msg.header.stamp = self.get_clock().now().to_msg() # Building a header into the ros_image_msg. This indicates the timestamp of the shot taken and published. ROS header
-        ros_image_msg.header.frame_id = 'camera_link'
+        ros_image_msg.header.frame_id = self.frame_id
 
         self.publisher_.publish(ros_image_msg)
     

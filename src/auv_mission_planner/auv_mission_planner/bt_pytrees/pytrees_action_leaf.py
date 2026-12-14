@@ -75,7 +75,16 @@ class RosActionLeaf(py_trees.behaviour.Behaviour):
         # py_trees passes INVALID when halted/preempted by timeout, fallback or safety guard
         if new_status == Status.INVALID and self._goal_handle is not None:
             self._goal_handle.cancel_goal_async()
+        elif new_status == Status.INVALID and self._goal_future is not None:
+            # Halted before the server replied: cancel as soon as the goal is accepted
+            self._goal_future.add_done_callback(self._cancel_if_accepted)
         self._reset_async_state()
+
+    @staticmethod
+    def _cancel_if_accepted(goal_future) -> None:
+        goal_handle = goal_future.result()
+        if goal_handle and goal_handle.accepted:
+            goal_handle.cancel_goal_async()
 
     def _reset_async_state(self) -> None:
         self._goal_handle = None

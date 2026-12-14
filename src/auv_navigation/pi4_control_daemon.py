@@ -29,6 +29,7 @@ BAR30_PERIOD_S = 0.05
 TARE_BAR30_START = True
 SENSOR_TIMEOUT_S = 0.5
 SETPOINT_TIMEOUT_S = 1.5
+DVL_LOST_S = 0.75  # no valid bottom lock for this long: x/y are frozen, so stop surge/sway
 
 PINS = [27, 22, 12, 18, 4, 17]
 GRIPPER_PIN = 6
@@ -311,6 +312,8 @@ def main() -> None:
     parser.add_argument('--no-gyro-yaw', action='store_true', help='Use INS $PRDID yaw instead of integrated GyroZ')
     parser.add_argument('--negate-ins-yaw', action='store_true', help='Negate yaw/GyroZ for ENU frame')
     parser.add_argument('--no-trim', action='store_true', help='Disable trims (air/bench test)')
+    parser.add_argument('--no-dvl-check', action='store_true',
+                        help='Bench only: keep surge/sway and report lock even without DVL bottom lock')
     parser.add_argument('--fake-odom', action='store_true', help='Use fake bench odometry (no INS/DVL/Bar30 needed)')
     parser.add_argument('--dry-run', action='store_true', help='Disable pigpio hardware output')
     args = parser.parse_args()
@@ -365,6 +368,8 @@ def main() -> None:
     gyro_yaw_deg: Optional[float] = None
     last_imu_ns: Optional[int] = None
     last_dvl_ns: Optional[int] = None
+    last_dvl_lock_ns: Optional[int] = None
+    dvl_locked = True
     prev_depth: Optional[float] = None
     prev_depth_mono: Optional[float] = None
     active_depth_sp: Optional[float] = None
@@ -401,6 +406,7 @@ def main() -> None:
                 vx_est = vy_est = vz_est = 0.0
                 pos_x, pos_y = 10.0, 14.0
                 cur_depth = 1.0
+                altitude = 1.0
                 odom_valid = True
                 odom_pkt = {
                     'x': pos_x, 'y': pos_y, 'z': cur_depth,
@@ -459,6 +465,18 @@ def main() -> None:
                             pos_x += (vx_b * math.cos(psi) - vy_b * math.sin(psi)) * dt_dvl
                             pos_y += (vx_b * math.sin(psi) + vy_b * math.cos(psi)) * dt_dvl
                     last_dvl_ns = dvl_ns
+
+                altitude = float(dvl[4]) if dvl_ok else None
+                if dvl_ok:
+                    last_dvl_lock_ns = dvl_ns
+                was_locked = dvl_locked
+                dvl_locked = args.no_dvl_check or (
+                    last_dvl_lock_ns is not None
+                    and (time.monotonic_ns() - last_dvl_lock_ns) / 1e9 <= DVL_LOST_S
+                )
+                if dvl_locked != was_locked:
+                    print('[DVL] Bottom lock regained' if dvl_locked
+                          else '[DVL] Bottom lock lost -> surge/sway stopped', flush=True)
 
                 if dvl_ok:
                     vx_est, vy_est = float(dvl[0]), float(dvl[1])
@@ -624,7 +642,12 @@ def main() -> None:
                         )
 
                     # 3. Sway demand & Dynamic Roll-Priority on T5/T6
+                    vx_des = float(sp.get('vx_des', 0.0))
                     vy_des = float(sp.get('vy_des', 0.0))
+                    if not dvl_locked:
+                        # Position is frozen: hold depth and heading, but do not travel blind
+                        vx_des = vy_des = 0.0
+                        status_msg = 'DVL lost'
                     sway_needed = submerged_mode and (abs(vy_des) > SWAY_VEL_THRESHOLD_MPS)
                     roll_enter = ROLL_SWAY_THRESHOLD_DEG if sway_needed else ROLL_THRESHOLD_DEG
                     roll_exit = ROLL_SWAY_EXIT_DEG if sway_needed else ROLL_EXIT_DEG
@@ -653,7 +676,6 @@ def main() -> None:
                         roll_latched = False
 
                     # 4. Surge & Sway
-                    vx_des = float(sp.get('vx_des', 0.0))
                     u_surge = 0.0
                     if abs(vx_des) > SURGE_THRESHOLD_MPS or abs(vx_est) > SURGE_THRESHOLD_MPS:
                         u_surge = clamp(
@@ -706,6 +728,8 @@ def main() -> None:
 
             telemetry = {
                 'odom': odom_pkt,
+                'dvl_locked': bool(dvl_locked),
+                'altitude': altitude,  # metres from the DVL to the floor, None without lock
                 'control_status': {
                     'enabled': bool(enabled_out),
                     'fault': bool(fault),

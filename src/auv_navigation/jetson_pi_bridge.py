@@ -2,7 +2,7 @@
 
 - Subscribes to /guidance/setpoint and /control/enable and forwards them to Pi 4 (UDP :5006)
 - Receives Pi 4 odometry, ControlStatus, and PWMs (UDP :5005) and publishes
-  /odometry/filtered, /control/status, and /thrusters/pwm on Jetson.
+  /odometry/filtered, /control/status, /navigation/dvl_locked, /navigation/altitude, and /thrusters/pwm on Jetson.
 """
 import json
 import math
@@ -13,7 +13,7 @@ import rclpy
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import Bool, Int32, Int32MultiArray
+from std_msgs.msg import Bool, Float32, Int32, Int32MultiArray
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint
 
@@ -51,6 +51,9 @@ class JetsonPiBridge(Node):
         self._odom_pub = self.create_publisher(Odometry, "/odometry/filtered", 10)
         self._status_pub = self.create_publisher(ControlStatus, "/control/status", 10)
         self._pwm_pub = self.create_publisher(Int32MultiArray, "/thrusters/pwm", 10)
+        self._dvl_pub = self.create_publisher(Bool, "/navigation/dvl_locked", 10)
+        self._altitude_pub = self.create_publisher(Float32, "/navigation/altitude", 10)
+        self._warned_no_dvl_field = False
 
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.create_subscription(MotionSetpoint, "/guidance/setpoint", self._setpoint_cb, 10)
@@ -137,6 +140,18 @@ class JetsonPiBridge(Node):
                 odom.twist.twist.angular.y = float(odom_data.get("gy", 0.0))
                 odom.twist.twist.angular.z = float(odom_data.get("gz", 0.0))
                 self._odom_pub.publish(odom)
+
+            if "dvl_locked" in pkt:
+                self._dvl_pub.publish(Bool(data=bool(pkt["dvl_locked"])))
+            elif not self._warned_no_dvl_field:
+                self._warned_no_dvl_field = True
+                self.get_logger().warn(
+                    "Pi telemetry has no dvl_locked field: DVL-loss protection is OFF. "
+                    "Update pi4_control_daemon.py on the Pi."
+                )
+
+            if pkt.get("altitude") is not None:
+                self._altitude_pub.publish(Float32(data=float(pkt["altitude"])))
 
             cs = pkt.get("control_status")
             if isinstance(cs, dict):

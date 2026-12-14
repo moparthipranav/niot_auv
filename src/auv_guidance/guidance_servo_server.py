@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool, Float32
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -13,6 +14,58 @@ from rclpy.node import Node
 
 from auv_interfaces.action import ExecuteGuidance
 from auv_interfaces.msg import MotionSetpoint, TargetDetection, TargetDetectionArray
+from terminal_guidance import (
+    AlignShot, BarHeight, LookAround, Sighting, State, TouchTarget, drop_error,
+)
+
+DOWNWARD_CLASSES = ("bin", "target_marker")
+ALTITUDE_TIMEOUT_SEC = 1.0
+BAR_MEASURE_SEC = 5.0  # longest wait for a level view of the bar once aligned
+
+# Final-stage settings. guidance_params.yaml explains each one and holds the vehicle's values.
+TERMINAL_DEFAULTS = {
+    "touch": {
+        "approach_speed_mps": 0.25,
+        "contact_speed_mps": 0.15,
+        "slow_within_m": 0.8,
+        "contact_window_m": 0.4,
+        "push_through_m": 0.3,
+        "max_offset_m": 0.15,
+        "blind_within_m": 0.8,
+        "max_travel_m": 2.5,
+        "max_depth_change_m": 0.6,
+        "nose_ahead_of_camera_m": 0.0,
+        "back_off_m": 0.6,
+        "back_off_speed_mps": 0.2,
+    },
+    "shot": {
+        "range_m": 1.5,
+        "range_tol_m": 0.25,
+        "side_tol_m": 0.06,
+        "height_tol_m": 0.06,
+        "angle_tol_deg": 8.0,
+        "max_speed_mps": 0.06,
+        "align_speed_mps": 0.2,
+        "max_depth_change_m": 0.6,
+        "launcher_right_m": 0.0,
+        "launcher_below_m": 0.0,
+    },
+    "drop": {
+        "tol_m": 0.08,
+        "max_speed_mps": 0.06,
+        "max_tilt_deg": 5.0,
+        "dropper_forward_m": 0.0,
+        "dropper_right_m": 0.0,
+        "camera_above_dvl_m": 0.0,
+        "target_height_m": 0.0,
+    },
+    "bar": {
+        "clearance_m": 0.0,  # 0 = keep the waypoint's depth
+        "min_depth_m": 0.3,
+        "past_bar_m": 1.0,
+        "max_tilt_deg": 3.0,
+    },
+}
 
 
 def _clamp(val: float, low: float, high: float) -> float:
@@ -25,6 +78,11 @@ def _normalize_angle(rad: float) -> float:
     while rad < -math.pi:
         rad += 2.0 * math.pi
     return rad
+
+
+def _tilt_from_quaternion(q) -> float:
+    """Angle between the vehicle's vertical axis and true vertical (roll and pitch together)."""
+    return math.acos(_clamp(1.0 - 2.0 * (q.x * q.x + q.y * q.y), -1.0, 1.0))
 
 
 def _yaw_from_quaternion(q) -> float:
@@ -68,6 +126,19 @@ class GuidanceServoServer(Node):
         self.declare_parameter("servo_gains.desired_area_torpedo_px", 16000.0)
         self.declare_parameter("servo_gains.desired_area_bin_px", 22000.0)
 
+        # Focal lengths in pixels for an image 640 px wide; scaled to the size received
+        self.declare_parameter("camera.front_focal_px", 620.5)
+        self.declare_parameter("camera.bottom_focal_px", 620.5)
+        self._front_focal = float(self.get_parameter("camera.front_focal_px").value)
+        self._bottom_focal = float(self.get_parameter("camera.bottom_focal_px").value)
+        self._terminal_cfg = {
+            group: {
+                name: float(self.declare_parameter(f"{group}.{name}", default).value)
+                for name, default in settings.items()
+            }
+            for group, settings in TERMINAL_DEFAULTS.items()
+        }
+
         self._loop_rate = float(self.get_parameter("loop_rate_hz").value)
         self._coast_timeout = float(self.get_parameter("vision_coast_timeout_sec").value)
         self._lost_timeout = float(self.get_parameter("target_lost_timeout_sec").value)
@@ -104,6 +175,9 @@ class GuidanceServoServer(Node):
         self._latest_odom: Optional[Odometry] = None
         self._last_odom_mono: Optional[float] = None
         self._vision_detections: dict[str, Tuple[TargetDetection, float]] = {}
+        self._image_scale: float = 1.0
+        self._altitude: Optional[Tuple[float, float]] = None  # metres above the floor, time
+        self._dvl_locked: bool = True  # sources that never report lock are assumed to have it
         self._goal_active: bool = False
         self._last_z_des: float = self._default_depth
         self._last_yaw_des: float = 0.0
@@ -112,6 +186,12 @@ class GuidanceServoServer(Node):
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10, callback_group=self._cb_group)
         self.create_subscription(
             TargetDetectionArray, "/vision/targets", self._vision_cb, 10, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            Bool, "/navigation/dvl_locked", self._dvl_cb, 10, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            Float32, "/navigation/altitude", self._altitude_cb, 10, callback_group=self._cb_group
         )
         self._setpoint_pub = self.create_publisher(MotionSetpoint, "/guidance/setpoint", 10)
         self._idle_timer = self.create_timer(1.0, self._idle_publish_cb, callback_group=self._cb_group)
@@ -130,8 +210,21 @@ class GuidanceServoServer(Node):
         self._latest_odom = msg
         self._last_odom_mono = time.monotonic()
 
+    def _dvl_cb(self, msg: Bool) -> None:
+        self._dvl_locked = bool(msg.data)
+
+    def _altitude_cb(self, msg: Float32) -> None:
+        self._altitude = (float(msg.data), time.monotonic())
+
+    def _current_altitude(self) -> Optional[float]:
+        if self._altitude is None or time.monotonic() - self._altitude[1] > ALTITUDE_TIMEOUT_SEC:
+            return None
+        return self._altitude[0]
+
     def _vision_cb(self, msg: TargetDetectionArray) -> None:
         received_mono = time.monotonic()
+        if msg.image_width > 0:
+            self._image_scale = msg.image_width / 640.0
         for detection in msg.detections:
             self._vision_detections[detection.class_name] = (detection, received_mono)
 
@@ -143,6 +236,9 @@ class GuidanceServoServer(Node):
             "VISUAL_SERVO",
             "PASS_GATE",
             "SURFACE_OCTAGON",
+            "TOUCH_TARGET",
+            "ALIGN_SHOT",
+            "LOOK_AROUND",
         }
         if goal_request.mode not in valid_modes:
             self.get_logger().warn(f"Rejected unknown guidance mode: {goal_request.mode}")
@@ -168,6 +264,50 @@ class GuidanceServoServer(Node):
             return None
         detection = cached[0]
         return detection if detection.confidence >= self._min_conf else None
+
+    def _sighting(self, *target_classes: str) -> Optional[Sighting]:
+        """Latest detection of the first class that is visible, as angles and metres."""
+        for target_class in target_classes:
+            det = self._find_best_detection(target_class)
+            if det is None:
+                continue
+            focal = self._front_focal * self._image_scale
+            return Sighting(
+                stamp=self._vision_detections[target_class][1],
+                tan_right=float(det.err_u_px) / focal,
+                tan_down=float(det.err_v_px) / focal,
+                range_m=float(det.relative_offset_body.x) if det.relative_offset_body.x > 0.0 else None,
+                turn_right=float(det.yaw_rad) if det.has_yaw else None,
+                size_ok=det.area_px >= 0.75 * self._desired_area_for_class("torpedo_target"),
+            )
+        return None
+
+    def _state(self, pose: Tuple[float, float, float, float]) -> State:
+        velocity = self._latest_odom.twist.twist.linear
+        return State(
+            time.monotonic(), *pose, vx=float(velocity.x), vy=float(velocity.y),
+            dvl_locked=self._dvl_locked,
+        )
+
+    def _drop_error(self, det: TargetDetection) -> Optional[Tuple[float, float]]:
+        """Metres (forward, right) still to move before the drop, or None without altitude."""
+        altitude = self._current_altitude()
+        if altitude is None:
+            return None
+        focal = self._bottom_focal * self._image_scale
+        return drop_error(
+            float(det.err_u_px) / focal, float(det.err_v_px) / focal, altitude, self._terminal_cfg["drop"]
+        )
+
+    def _steady_for_drop(self) -> bool:
+        cfg = self._terminal_cfg["drop"]
+        velocity = self._latest_odom.twist.twist.linear
+        tilt = _tilt_from_quaternion(self._latest_odom.pose.pose.orientation)
+        return (
+            math.hypot(velocity.x, velocity.y) <= cfg["max_speed_mps"]
+            and tilt <= math.radians(cfg["max_tilt_deg"])
+            and self._dvl_locked
+        )
 
     def _publish_setpoint(
         self,
@@ -298,7 +438,8 @@ class GuidanceServoServer(Node):
         last_seen_mono: Optional[float] = None
         last_det: Optional[TargetDetection] = None
         aligned_since_mono: Optional[float] = None
-        gate_pass_start_mono: Optional[float] = None
+        gate_drive_sec = 0.0
+        gate_tick_mono = 0.0
         gate_entry_xy: Optional[Tuple[float, float]] = None
         gate_locked_yaw: Optional[float] = None
         gate_stage = "ALIGN"
@@ -311,6 +452,24 @@ class GuidanceServoServer(Node):
         search_wp_idx = 0
         search_stage = "ALIGN_YAW"
         search_stage_since: Optional[float] = None
+
+        bar = BarHeight(self._terminal_cfg["bar"])
+        gate_z = tz
+        gate_settled_since: Optional[float] = None
+
+        # Final-stage modes are run by terminal_guidance.py, one step per loop
+        terminal = None
+        if mode == "TOUCH_TARGET":
+            terminal = TouchTarget(
+                self._terminal_cfg["touch"], tz, self._servo_yaw_sign, self._lost_timeout
+            )
+        elif mode == "ALIGN_SHOT":
+            terminal = AlignShot(
+                self._terminal_cfg["shot"], tz, tyaw, self._servo_yaw_sign, self._servo_sway_sign,
+                servo_hold_sec, self._lost_timeout,
+            )
+        elif mode == "LOOK_AROUND":
+            terminal = LookAround(tz, servo_hold_sec)
 
         rate = self.create_rate(max(self._loop_rate, 1.0))
         self._goal_active = True
@@ -331,6 +490,8 @@ class GuidanceServoServer(Node):
                     self._publish_setpoint(mode, 0.0, 0.0, self._last_z_des, self._last_yaw_des, 0.0, valid=True)
                     self.get_logger().warning(
                         f"Guidance goal {mode} timed out after {elapsed:.1f}s."
+                        + (f" Not ready to fire: {', '.join(terminal.blocked_by)}."
+                           if isinstance(terminal, AlignShot) else "")
                     )
                     res = ExecuteGuidance.Result()
                     res.success = False
@@ -362,7 +523,32 @@ class GuidanceServoServer(Node):
                 feedback.elapsed_sec = float(elapsed)
                 feedback.target_visible = bool(target_visible)
 
-                if mode in ("TRANSIT_POSE", "SURFACE_OCTAGON"):
+                if terminal is not None:
+                    if mode == "ALIGN_SHOT":  # aim at the heart; use the whole board if it is not seen
+                        sighting = self._sighting(goal.target_class, "torpedo_target")
+                    else:
+                        sighting = self._sighting(goal.target_class)
+                    step = terminal.step(self._state(pose), sighting)
+                    self._publish_setpoint(mode, vx=step.vx, vy=step.vy, z_des=step.z, yaw_des=step.yaw)
+                    feedback.position_error = float(step.error)
+                    feedback.target_visible = sighting is not None
+                    goal_handle.publish_feedback(feedback)
+                    if step.outcome:
+                        evidence = getattr(terminal, "evidence", "")
+                        self.get_logger().info(
+                            f"{mode}: {step.outcome}" + (f" ({evidence})" if evidence else "")
+                        )
+                        res = ExecuteGuidance.Result()
+                        res.success = step.outcome == "REACHED"
+                        res.outcome_code = step.outcome
+                        res.final_pos_error = float(step.error)
+                        if res.success:
+                            goal_handle.succeed()
+                        else:
+                            goal_handle.abort()
+                        return res
+
+                elif mode in ("TRANSIT_POSE", "SURFACE_OCTAGON"):
                     heading_to_goal = math.atan2(dy, dx)
                     yaw_to_goal_err = _normalize_angle(heading_to_goal - yaw)
                     depth_tol = 0.10
@@ -579,9 +765,22 @@ class GuidanceServoServer(Node):
                         vx, vy, z_cmd, yaw_des, yaw_rate = self._compute_servo_commands(
                             active_det, tz, yaw, surge_scale=0.6, z_cur=z
                         )
+                        err_tol = pos_tol
+                        metres = (
+                            self._drop_error(active_det)
+                            if active_det.class_name in DOWNWARD_CLASSES else None
+                        )
+                        if metres is not None:
+                            # Height above the floor is known: steer the dropper, not the camera, in metres
+                            vx = _clamp(0.8 * metres[0], -0.25, 0.25)
+                            vy = self._servo_sway_sign * _clamp(0.8 * metres[1], -0.25, 0.25)
                         self._publish_setpoint(mode, vx=vx, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
 
-                        if active_det.class_name in ("bin", "target_marker"):
+                        if metres is not None:
+                            px_err = math.hypot(*metres)
+                            err_tol = self._terminal_cfg["drop"]["tol_m"]
+                            area_ok = self._steady_for_drop()
+                        elif active_det.class_name in DOWNWARD_CLASSES:
                             px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
                             area_ok = True
                         elif active_det.class_name in ("torpedo_target", "buoy"):
@@ -592,7 +791,7 @@ class GuidanceServoServer(Node):
                             px_err = abs(float(active_det.err_u_px))
                             target_area = self._desired_area_for_class(active_det.class_name)
                             area_ok = float(active_det.area_px) >= (0.75 * target_area)
-                        if px_err <= pos_tol and area_ok:
+                        if px_err <= err_tol and area_ok:
                             if aligned_since_mono is None:
                                 aligned_since_mono = now
                             elif (now - aligned_since_mono) >= servo_hold_sec:
@@ -641,36 +840,95 @@ class GuidanceServoServer(Node):
                                 active_det, tz, yaw, surge_scale=0.35
                             )
                             self._publish_setpoint(mode, vx=0.0, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
+                            # Without a configured clearance and bar width, keep the waypoint's depth
+                            sighting = self._sighting(goal.target_class)
+                            bar_sighted = (
+                                self._terminal_cfg["bar"]["clearance_m"] > 0.0
+                                and active_det.relative_offset_body.x > 0.0
+                            )
+                            if bar_sighted and sighting is not None:
+                                top_px = float(active_det.err_v_px) - 0.5 * float(active_det.height_px)
+                                bar.add(
+                                    self._state(pose), sighting, top_px / (self._front_focal * self._image_scale),
+                                    _tilt_from_quaternion(self._latest_odom.pose.pose.orientation),
+                                )
                             if abs(float(active_det.err_u_px)) <= pos_tol:
                                 if aligned_since_mono is None:
                                     aligned_since_mono = now
-                                elif (now - aligned_since_mono) >= 0.5:
-                                    gate_stage = "DRIVE_THROUGH"
-                                    gate_pass_start_mono = now
-                                    gate_entry_xy = (x, y)
+                                elif (now - aligned_since_mono) >= (
+                                    0.5 if bar.ready or not bar_sighted else BAR_MEASURE_SEC
+                                ):
                                     gate_locked_yaw = yaw
+                                    if bar_sighted and not bar.ready:
+                                        self.get_logger().warning(
+                                            "Bar height not measured (vehicle tilted?): keeping the waypoint's depth."
+                                        )
+                                    if bar.ready:
+                                        gate_z, fits = bar.crossing_depth(tz)
+                                        gate_clear_dist = bar.distance_to_clear(gate_clear_dist)
+                                        gate_pass_timeout = max(
+                                            gate_pass_timeout, 1.5 * gate_clear_dist / max(gate_surge, 0.05)
+                                        )
+                                        self.get_logger().info(
+                                            f"Crossing the bar at {gate_z:.2f} m depth, driving {gate_clear_dist:.1f} m."
+                                        )
+                                        if not fits:
+                                            self.get_logger().warning(
+                                                "The bar is too shallow for the full clearance: crossing at min_depth_m."
+                                            )
+                                    gate_stage = "SET_HEIGHT"
                             else:
                                 aligned_since_mono = None
 
                         goal_handle.publish_feedback(feedback)
 
+                    elif gate_stage == "SET_HEIGHT":
+                        # Reach the crossing depth before moving; the bar may leave the view meanwhile
+                        self._publish_setpoint(mode, z_des=gate_z, yaw_des=gate_locked_yaw)
+                        goal_handle.publish_feedback(feedback)
+                        if gate_z != tz and abs(z - gate_z) > 0.10:
+                            gate_settled_since = None
+                        elif gate_settled_since is None:
+                            gate_settled_since = now
+                        if gate_z == tz or (
+                            gate_settled_since is not None and now - gate_settled_since >= 0.5
+                        ):
+                            gate_stage = "DRIVE_THROUGH"
+                            gate_tick_mono = now
+                            gate_entry_xy = (x, y)
+
                     elif gate_stage == "DRIVE_THROUGH":
                         pass_yaw = gate_locked_yaw if gate_locked_yaw is not None else yaw
-                        self._publish_setpoint(mode, vx=gate_surge, vy=0.0, z_des=tz, yaw_des=pass_yaw, yaw_rate_des=0.0)
-                        traveled = math.hypot(x - gate_entry_xy[0], y - gate_entry_xy[1]) if gate_entry_xy else 0.0
-                        pass_elapsed = (now - gate_pass_start_mono) if gate_pass_start_mono else 0.0
+                        self._publish_setpoint(mode, vx=gate_surge, vy=0.0, z_des=gate_z, yaw_des=pass_yaw, yaw_rate_des=0.0)
+                        # Progress along the locked heading; sideways drift is not progress
+                        traveled = (
+                            (x - gate_entry_xy[0]) * math.cos(pass_yaw)
+                            + (y - gate_entry_xy[1]) * math.sin(pass_yaw)
+                        )
+                        # The Pi stops travel while DVL lock is lost, so that time does not count
+                        if self._dvl_locked:
+                            gate_drive_sec += now - gate_tick_mono
+                        gate_tick_mono = now
 
                         feedback.position_error = float(max(0.0, gate_clear_dist - traveled))
                         goal_handle.publish_feedback(feedback)
 
-                        if traveled >= gate_clear_dist or pass_elapsed >= gate_pass_timeout:
-                            self._publish_setpoint(mode, 0.0, 0.0, tz, pass_yaw, 0.0)
+                        cleared = traveled >= gate_clear_dist
+                        if cleared or gate_drive_sec >= gate_pass_timeout:
+                            self._publish_setpoint(mode, 0.0, 0.0, gate_z, pass_yaw, 0.0)
                             res = ExecuteGuidance.Result()
-                            res.success = True
-                            res.outcome_code = "REACHED"
+                            res.success = cleared
+                            res.outcome_code = "REACHED" if cleared else "GATE_NOT_CLEARED"
                             res.final_pos_error = float(max(0.0, gate_clear_dist - traveled))
                             res.final_yaw_error = float(abs(_normalize_angle(pass_yaw - yaw)))
-                            goal_handle.succeed()
+                            if cleared:
+                                goal_handle.succeed()
+                            else:
+                                self.get_logger().warning(
+                                    f"Gate not cleared: {traveled:.2f} of {gate_clear_dist:.2f} m "
+                                    f"in {gate_drive_sec:.1f}s."
+                                )
+                                goal_handle.abort()
                             return res
 
                 rate.sleep()

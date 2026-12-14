@@ -15,6 +15,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 from auv_interfaces.msg import TargetDetection, TargetDetectionArray
+from auv_vision.active_camera import ActiveCamera
 
 
 class YoloVisionNode(Node):
@@ -25,6 +26,7 @@ class YoloVisionNode(Node):
 
         self.declare_parameter("model_path", "best.pt")
         self.declare_parameter("image_topic", "/camera/image_raw")
+        self.declare_parameter("use_active_camera", False)
         self.declare_parameter("conf_threshold", 0.45)
         self.declare_parameter("device", "0", ParameterDescriptor(dynamic_typing=True))
         self.declare_parameter("imgsz", 640)
@@ -46,12 +48,11 @@ class YoloVisionNode(Node):
         self._targets_pub = self.create_publisher(TargetDetectionArray, "/vision/targets", 10)
         self._debug_pub = self.create_publisher(Image, "/vision/debug_image", 10)
 
-        self.create_subscription(
-            Image,
-            image_topic,
-            self._image_cb,
-            qos_profile_sensor_data,
-        )
+        if self.get_parameter("use_active_camera").value:
+            image_topic = "/vision/active_camera"
+            self._active_camera = ActiveCamera(self, self._image_cb)
+        else:
+            self.create_subscription(Image, image_topic, self._image_cb, qos_profile_sensor_data)
         self.get_logger().info(
             f"YOLO vision node ready on '{image_topic}' (conf>={self._conf}, device={self._device})."
         )
@@ -108,6 +109,8 @@ class YoloVisionNode(Node):
                     det.err_u_px = float(u - w * 0.5)
                     det.err_v_px = float(v - h * 0.5)
                     det.area_px = float(bw * bh)
+                    det.width_px = float(bw)
+                    det.height_px = float(bh)
                     det.relative_offset_body = Vector3(x=0.0, y=0.0, z=0.0)
                     out.detections.append(det)
 

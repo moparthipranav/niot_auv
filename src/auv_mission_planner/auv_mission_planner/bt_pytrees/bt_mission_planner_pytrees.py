@@ -1,6 +1,8 @@
 import json
 import math
 import time
+from collections import deque
+from statistics import median
 from typing import Callable, List
 import yaml
 import rclpy
@@ -12,7 +14,9 @@ from py_trees.common import OneShotPolicy, Status
 
 from auv_interfaces.msg import ControlStatus, TargetDetectionArray
 
+from ..cameras import camera_for
 from .pytrees_mission_actions import (
+    make_final_stage_leaf,
     make_payload_leaf,
     make_pass_gate_leaf,
     make_path_follow_leaf,
@@ -123,6 +127,9 @@ class BTPyTreesPlannerNode(Node):
         self._tick_rate = float(mission_cfg.get("tick_rate_hz", 15.0))
         self._odom_state = float(mission_cfg.get("odom_state_timeout_sec", 0.5))
         self._health_grace = float(mission_cfg.get("health_grace_sec", 2.0))
+        self._dvl_lost_abort = float(mission_cfg.get("dvl_lost_abort_sec", 15.0))
+        self._reserve_speed = max(0.05, float(mission_cfg.get("octagon_reserve_speed_mps", 0.35)))
+        self._reserve_fixed = float(mission_cfg.get("octagon_reserve_fixed_sec", 45.0))
         self._vision_state = float(mission_cfg.get("vision_state_timeout_sec", 0.5))
         self._min_conf = float(
             cfg_root.get("guidance_servo_server", {})
@@ -137,6 +144,10 @@ class BTPyTreesPlannerNode(Node):
                 self.get_logger().error(f"No objective matched objective_id='{objective_id}'")
             else:
                 self.get_logger().info(f"Running single-objective test: {objective_id}")
+
+        # Optional: how to confirm the octagon by camera before surfacing
+        self._octagon_cfg = mission_cfg.get("octagon_check", {})
+        self._octagon_sightings = deque(maxlen=30)
 
         self._start_mono = time.monotonic()
         self._bb = {
@@ -153,8 +164,11 @@ class BTPyTreesPlannerNode(Node):
             "mission_active": False,
             "abort_reason": "",
             "unhealthy_since": None,
+            "dvl_lost_since": None,
+            "octagon_now": False,
             "last_enable_pub_mono": 0.0,
             "last_bin_pose": None,
+            "octagon_seen_at": None,  # x, y once the octagon has been confirmed by camera
             "mission_config": mission_cfg,
             "current_objective": objectives[0] if objectives else {},
             "active_stage": "INIT",
@@ -163,8 +177,10 @@ class BTPyTreesPlannerNode(Node):
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10)
         self.create_subscription(TargetDetectionArray, "/vision/targets", self._vision_cb, 10)
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_cb, 10)
+        self.create_subscription(Bool, "/navigation/dvl_locked", self._dvl_cb, 10)
         self._enable_pub = self.create_publisher(Bool, "/control/enable", 10)
         self._payload_enable_pub = self.create_publisher(Bool, "/payload/enable", 10)
+        self._camera_pub = self.create_publisher(String, "/vision/active_camera", 10)
         self._status_pub = self.create_publisher(String, "/mission/status", 10)
 
         root = self._build_trees(objectives)
@@ -182,15 +198,31 @@ class BTPyTreesPlannerNode(Node):
         self._bb["latest_odom"] = msg
         self._bb["last_odom_mono"] = time.monotonic()
 
+    def _active_camera(self) -> str:
+        """Camera whose images go to YOLO: the running task's, or none between tasks."""
+        obj = self._bb["current_objective"]
+        stage = self._bb["active_stage"]
+        if not self._bb["mission_active"] or self._bb["abort_reason"]:
+            return "none"
+        if self._octagon_cfg and stage in ("OCTAGON_TRANSIT", "OCTAGON_LOOK"):
+            return camera_for({"id": "octagon_check", **self._octagon_cfg})
+        return camera_for(obj) if stage.startswith(f"{obj.get('id', 'obj')}:") else "none"
+
     def _vision_cb(self, msg: TargetDetectionArray) -> None:
+        # Drop late results from the other camera after a switch
+        frame = msg.header.frame_id
+        if frame in ("front_camera", "bottom_camera") and frame != f"{self._active_camera()}_camera":
+            return
         received_mono = time.monotonic()
         cache = self._bb["vision_cache"]
         for detection in getattr(msg, "detections", []):
             class_name = getattr(detection, "class_name", "")
             if class_name:
                 cache[class_name] = (detection, received_mono)
-                if class_name == "bin" and getattr(detection, "confidence", 0.0) >= self._min_conf:
+                if class_name == "bin" and frame != "front_camera" and getattr(detection, "confidence", 0.0) >= self._min_conf:
                     self._record_bin_pose(detection)
+                if class_name == self._octagon_cfg.get("target_class"):
+                    self._record_octagon(detection, msg.image_width)
         self._bb["latest_targets"] = [
             detection
             for detection, seen_mono in cache.values()
@@ -207,7 +239,7 @@ class BTPyTreesPlannerNode(Node):
         yaw_rad = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         rel = getattr(detection, "relative_offset_body", None)
         bx, by = float(p.x), float(p.y)
-        if rel is not None and float(rel.x) > 0.0:
+        if rel is not None and (rel.x or rel.y):
             bx += float(rel.x) * math.cos(yaw_rad) - float(rel.y) * math.sin(yaw_rad)
             by += float(rel.x) * math.sin(yaw_rad) + float(rel.y) * math.cos(yaw_rad)
         self._bb["last_bin_pose"] = {
@@ -217,11 +249,65 @@ class BTPyTreesPlannerNode(Node):
             "yaw_deg": math.degrees(yaw_rad),
         }
 
+    def _record_octagon(self, detection, image_width: int) -> None:
+        """Locate the octagon on the map; accept it once several sightings agree."""
+        if not self._bb["active_stage"].startswith("OCTAGON_") or self._bb["latest_odom"] is None:
+            return
+        rel = detection.relative_offset_body
+        half_width = detection.width_px / 2.0
+        cut_off = image_width > 0 and (
+            detection.center_u_px - half_width < 3 or detection.center_u_px + half_width > image_width - 3
+        )
+        if detection.confidence < self._min_conf or cut_off or not (rel.x or rel.y):
+            return
+        pose = self._bb["latest_odom"].pose.pose
+        q = pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        x = pose.position.x + rel.x * math.cos(yaw) - rel.y * math.sin(yaw)
+        y = pose.position.y + rel.x * math.sin(yaw) + rel.y * math.cos(yaw)
+
+        wp = self._bb["mission_config"].get("octagon_waypoint", {"x": 10.0, "y": 24.0})
+        limit = float(self._octagon_cfg.get("max_correction_m", 3.0))
+        if math.hypot(x - float(wp["x"]), y - float(wp["y"])) > limit or not self._inside_walls(x, y):
+            return
+        self._octagon_sightings.append((x, y))
+        if len(self._octagon_sightings) < int(self._octagon_cfg.get("min_sightings", 5)):
+            return
+        x = median(s[0] for s in self._octagon_sightings)
+        y = median(s[1] for s in self._octagon_sightings)
+        agree = sum(math.hypot(sx - x, sy - y) < 0.5 for sx, sy in self._octagon_sightings)
+        if agree < 0.6 * len(self._octagon_sightings):
+            return
+        if self._bb["octagon_seen_at"] is None:
+            self.get_logger().info(f"Octagon confirmed by camera near ({x:.1f}, {y:.1f})")
+        self._bb["octagon_seen_at"] = {"x": x, "y": y}
+
+    def _inside_walls(self, x: float, y: float) -> bool:
+        arena = self._arena_cfg
+        return (
+            float(arena.get("min_x_m", -1e6)) <= x <= float(arena.get("max_x_m", 1e6))
+            and float(arena.get("min_y_m", -1e6)) <= y <= float(arena.get("max_y_m", 1e6))
+        )
+
     def _ctrl_cb(self, msg: ControlStatus) -> None:
         self._bb["control_status_received"] = True
         self._bb["control_enabled"] = bool(getattr(msg, "enabled", True))
         self._bb["control_fault"] = bool(getattr(msg, "fault", False))
         self._bb["control_status_text"] = str(getattr(msg, "status_msg", ""))
+
+    def _dvl_cb(self, msg: Bool) -> None:
+        if msg.data:
+            self._bb["dvl_lost_since"] = None
+        elif self._bb["dvl_lost_since"] is None:
+            self._bb["dvl_lost_since"] = time.monotonic()
+
+    def _dvl_lost_too_long(self, bb: dict) -> bool:
+        lost_since = bb["dvl_lost_since"]
+        if lost_since is None or bb["active_stage"] in ("OCTAGON_SURFACE", "SURFACE_IN_PLACE"):
+            return False
+        # The DVL may only lock after diving, so never count time before the mission started
+        lost_since = max(lost_since, bb["mission_start_mono"] or lost_since)
+        return (time.monotonic() - lost_since) > self._dvl_lost_abort
 
     def _system_healthy(self, bb: dict) -> bool:
         now = time.monotonic()
@@ -250,6 +336,8 @@ class BTPyTreesPlannerNode(Node):
         reason = ""
         if not healthy and (now - bb["unhealthy_since"]) > self._health_grace:
             reason = "SYSTEM_UNHEALTHY"
+        elif self._dvl_lost_too_long(bb):
+            reason = "DVL_LOST"
         elif not self._mission_time_left(bb):
             reason = "MISSION_TIMEOUT"
         elif not self._within_arena(bb):
@@ -266,6 +354,45 @@ class BTPyTreesPlannerNode(Node):
         if start is None:
             return True
         return (time.monotonic() - start) < self._total_timeout
+
+    def _octagon_reserve_sec(self, bb: dict) -> float:
+        """Time needed to reach the octagon from here and surface inside it."""
+        odom = bb.get("latest_odom")
+        if odom is None:
+            return self._reserve_fixed
+        p = odom.pose.pose.position
+        wp = bb["mission_config"].get("octagon_waypoint", {"x": 10.0, "y": 24.0})
+        distance = math.hypot(float(wp["x"]) - p.x, float(wp["y"]) - p.y)
+        return self._reserve_fixed + distance / self._reserve_speed
+
+    def _must_go_to_octagon(self, bb: dict, obj_id: str) -> bool:
+        """True once only the octagon reserve is left. Never interrupts a drop or shot."""
+        if bb["active_stage"] == f"{obj_id}:PAYLOAD":
+            return False
+        start = bb.get("mission_start_mono")
+        if start is not None and not bb["octagon_now"]:
+            time_left = self._total_timeout - (time.monotonic() - start)
+            reserve = self._octagon_reserve_sec(bb)
+            if time_left <= reserve:
+                bb["octagon_now"] = True
+                self.get_logger().warn(
+                    f"{time_left:.0f}s left and {reserve:.0f}s needed for the octagon: "
+                    f"leaving objectives from '{obj_id}' onwards"
+                )
+        return bb["octagon_now"]
+
+    def _with_octagon_reserve(self, obj: dict) -> py_trees.behaviour.Behaviour:
+        """Skip or interrupt an objective when it would use up the octagon's time."""
+        obj_id = obj.get("id", "obj")
+        selector = py_trees.composites.Selector(name=f"{obj_id}_OrOctagon", memory=False)
+        selector.add_children([
+            LambdaCondition(
+                f"{obj_id}_OctagonTimeReached", self._bb,
+                lambda bb, i=obj_id: self._must_go_to_octagon(bb, i),
+            ),
+            self._build_objective(obj),
+        ])
+        return selector
 
     def _within_arena(self, bb: dict) -> bool:
         if not self._arena_cfg:
@@ -401,6 +528,16 @@ class BTPyTreesPlannerNode(Node):
             act_seq.add_child(servo)
         if obj.get("type") == "GATE" and obj.get("gate_pass"):
             act_seq.add_child(pass_gate)
+        if obj.get("touch", {}).get("enabled", False):
+            act_seq.add_child(make_final_stage_leaf(
+                self, self._bb, self._set_stage(obj, f"{obj_id}:TOUCH"),
+                "TOUCH_TARGET", "touch", obj.get("target_class", "buoy"), "TouchTarget",
+            ))
+        if obj.get("shot", {}).get("enabled", False):
+            act_seq.add_child(make_final_stage_leaf(
+                self, self._bb, self._set_stage(obj, f"{obj_id}:ALIGN_SHOT"),
+                "ALIGN_SHOT", "shot", obj["shot"].get("aim_class", "heart"), "AlignShot",
+            ))
 
         retry_act = py_trees.decorators.Retry(
             name=f"{obj_id}_Retry",
@@ -457,6 +594,8 @@ class BTPyTreesPlannerNode(Node):
             name="OctagonTransitBestEffort",
             child=make_transit_leaf(self, self._bb, self._set_stage(octagon, "OCTAGON_TRANSIT")),
         ))
+        if self._octagon_cfg:
+            mission_seq.add_child(self._octagon_check(octagon))
         mission_seq.add_child(make_surface_leaf(
             self,
             self._bb,
@@ -464,12 +603,47 @@ class BTPyTreesPlannerNode(Node):
             emergency=False,
         ))
 
+    def _octagon_check(self, octagon: dict) -> py_trees.behaviour.Behaviour:
+        """Look for the octagon if it was not seen on the way, then move under it.
+
+        Surfacing still goes ahead at the waypoint if it is never seen.
+        """
+        def confirmed(bb: dict) -> bool:
+            return bb["octagon_seen_at"] is not None
+
+        octagon = {**octagon, "look": {
+            "timeout_sec": float(self._octagon_cfg.get("look_timeout_sec", 30.0)), "hold_duration_sec": 2.0,
+        }}
+        find = py_trees.composites.Selector(name="FindOctagon", memory=True)
+        find.add_children([
+            LambdaCondition("OctagonSeenOnTheWay", self._bb, confirmed),
+            make_final_stage_leaf(
+                self, self._bb, self._set_stage(octagon, "OCTAGON_LOOK"),
+                "LOOK_AROUND", "look", self._octagon_cfg.get("target_class", "octagon"), "LookForOctagon",
+            ),
+        ])
+
+        def centre(bb: dict) -> None:
+            wp = {**octagon["waypoint"], **(bb["octagon_seen_at"] or {})}
+            self._set_stage({**octagon, "waypoint": wp}, "OCTAGON_CENTRE")(bb)
+
+        move = py_trees.composites.Sequence(name="MoveUnderOctagon", memory=True)
+        move.add_children([
+            find,
+            LambdaCondition("OctagonConfirmed", self._bb, confirmed),
+            make_transit_leaf(self, self._bb, centre, name="TransitUnderOctagon"),
+        ])
+        return py_trees.decorators.FailureIsSuccess(name="OctagonCheckBestEffort", child=move)
+
     def _build_trees(self, objectives: List[dict]) -> py_trees.behaviour.Behaviour:
         guard = LambdaCondition("IsSafeToRun", self._bb, self._safe_to_run)
 
         mission_seq = py_trees.composites.Sequence(name="MissionObjectives", memory=True)
         for obj in objectives:
-            mission_seq.add_child(self._build_objective(obj))
+            if self._single_task:
+                mission_seq.add_child(self._build_objective(obj))
+            else:
+                mission_seq.add_child(self._with_octagon_reserve(obj))
 
         if self._single_task:
             # Task tests surface where they finish instead of driving to the octagon
@@ -547,6 +721,7 @@ class BTPyTreesPlannerNode(Node):
                 self._bb["last_enable_pub_mono"] = now
 
         self._tree.tick()
+        self._camera_pub.publish(String(data=self._active_camera()))
         start = self._bb.get("mission_start_mono") or self._start_mono
         msg = String()
         msg.data = json.dumps({
@@ -556,6 +731,10 @@ class BTPyTreesPlannerNode(Node):
             "control_enabled": self._bb.get("control_enabled", False),
             "system_healthy": self._system_healthy(self._bb),
             "within_arena": self._within_arena(self._bb),
+            "dvl_locked": self._bb["dvl_lost_since"] is None,
+            "abort_reason": self._bb["abort_reason"],
+            "active_camera": self._active_camera(),
+            "octagon_confirmed": self._bb["octagon_seen_at"] is not None,
         })
         self._status_pub.publish(msg)
 

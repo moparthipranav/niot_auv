@@ -9,6 +9,7 @@ import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool, Float32
 
 from auv_interfaces.action import ExecuteGuidance
 from auv_interfaces.msg import MotionSetpoint, TargetDetection, TargetDetectionArray
@@ -32,12 +33,19 @@ class Harness:
 
     def __init__(self):
         self.yaw_deg = 0.0
+        self.x = 0.0
+        self.y = 0.0
+        self.z = 1.0
+        self.vx = 0.0
+        self.altitude = None  # None: not published, as with an old Pi daemon
         self.detection = None
         self.setpoints = []
         self.server = GuidanceServoServer()
         self.node = rclpy.create_node("guidance_test_harness")
         self.odom_pub = self.node.create_publisher(Odometry, "/odometry/filtered", 10)
         self.vision_pub = self.node.create_publisher(TargetDetectionArray, "/vision/targets", 10)
+        self.dvl_pub = self.node.create_publisher(Bool, "/navigation/dvl_locked", 10)
+        self.altitude_pub = self.node.create_publisher(Float32, "/navigation/altitude", 10)
         self.node.create_subscription(MotionSetpoint, "/guidance/setpoint", self.setpoints.append, 10)
         self.client = ActionClient(self.node, ExecuteGuidance, "/guidance/execute")
         self.node.create_timer(1.0 / 30.0, self._publish)
@@ -51,11 +59,16 @@ class Harness:
 
     def _publish(self):
         odom = Odometry()
-        odom.pose.pose.position.z = 1.0
+        odom.pose.pose.position.x = self.x
+        odom.pose.pose.position.y = self.y
+        odom.pose.pose.position.z = self.z
+        odom.twist.twist.linear.x = self.vx
         half_yaw = math.radians(self.yaw_deg) / 2.0
         odom.pose.pose.orientation.z = math.sin(half_yaw)
         odom.pose.pose.orientation.w = math.cos(half_yaw)
         self.odom_pub.publish(odom)
+        if self.altitude is not None:
+            self.altitude_pub.publish(Float32(data=self.altitude))
         if self.detection is not None:
             self.vision_pub.publish(TargetDetectionArray(detections=[self.detection]))
 
@@ -75,6 +88,28 @@ class Harness:
         goal.target_pose.pose.orientation.w = math.cos(half_yaw)
         accepted = self.client.send_goal_async(goal)
         wait_for(accepted.done)
+        return accepted.result().get_result_async()
+
+    def start_goal(self, **fields):
+        goal = ExecuteGuidance.Goal(**fields)
+        goal.target_pose.pose.position.z = 1.0
+        goal.target_pose.pose.orientation.w = 1.0
+        accepted = self.client.send_goal_async(goal)
+        wait_for(accepted.done)
+        return accepted.result().get_result_async()
+
+    def start_gate_drive(self, pass_timeout_sec):
+        """Align on a gate and return the result future once the drive-through has begun."""
+        self.detection = make_detection("gate")
+        wait_for(lambda: self.server._find_best_detection("gate") is not None)
+        goal = ExecuteGuidance.Goal(
+            mode="PASS_GATE", target_class="gate", timeout_sec=30.0, pos_tolerance=20.0,
+            clearance_dist_m=1.8, pass_surge_mps=0.45, pass_timeout_sec=pass_timeout_sec,
+        )
+        goal.target_pose.pose.position.z = 1.0
+        accepted = self.client.send_goal_async(goal)
+        wait_for(accepted.done)
+        wait_for(lambda: self.setpoints and self.setpoints[-1].vx_des > 0.4)
         return accepted.result().get_result_async()
 
     def close(self):
@@ -157,3 +192,120 @@ def test_bin_servo_uses_downward_camera_axes(harness):
     assert vx > 0.0  # bin ahead (towards the top of the image)
     assert vy != 0.0
     assert yaw_rate == 0.0
+
+
+def test_gate_passes_only_after_full_clearance(harness):
+    result = harness.start_gate_drive(pass_timeout_sec=5.0)
+    harness.x = 1.7
+    time.sleep(0.4)
+    assert not result.done()
+    harness.x = 1.9
+    wait_for(result.done)
+    assert result.result().result.success
+    assert result.result().result.outcome_code == "REACHED"
+
+
+@pytest.mark.parametrize("x, y", [(0.0, 0.0), (1.0, 0.0), (0.0, 2.5)])
+def test_gate_not_passed_if_blocked_or_pushed_sideways(harness, x, y):
+    result = harness.start_gate_drive(pass_timeout_sec=1.0)
+    harness.x, harness.y = x, y
+    wait_for(result.done)
+    assert not result.result().result.success
+    assert result.result().result.outcome_code == "GATE_NOT_CLEARED"
+
+
+def test_gate_timer_pauses_during_dvl_loss(harness):
+    result = harness.start_gate_drive(pass_timeout_sec=1.0)
+    harness.dvl_pub.publish(Bool(data=False))
+    time.sleep(1.6)
+    assert not result.done()
+    harness.dvl_pub.publish(Bool(data=True))
+    harness.x = 1.9
+    wait_for(result.done)
+    assert result.result().result.success
+
+
+def test_bin_alignment_in_metres_when_altitude_is_known(harness):
+    cfg = harness.server._terminal_cfg["drop"]
+    cfg["dropper_forward_m"] = 0.10
+    harness.altitude = 1.0
+    wait_for(lambda: harness.server._current_altitude() is not None)
+    # Centred under the camera, so the 10 cm dropper offset still has to be corrected (backwards)
+    harness.detection = make_detection("target_marker")
+    result = harness.start_servo(timeout_sec=10.0)
+    wait_for(lambda: harness.setpoints[-1].mode == "VISUAL_SERVO" and harness.setpoints[-1].vx_des < -0.05)
+    time.sleep(0.6)
+    assert not result.done()
+    # Under the dropper (10 cm ahead = 62 px up), but still moving
+    harness.vx = 0.2
+    harness.detection = make_detection("target_marker", err_v=-62.0)
+    time.sleep(0.8)
+    assert not result.done()
+    harness.vx = 0.0
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"
+
+
+def test_bin_alignment_falls_back_to_pixels_without_altitude(harness):
+    harness.detection = make_detection("target_marker", err_v=10.0)
+    result = harness.start_servo()
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"
+
+
+def test_touch_goal_reports_contact_after_backing_off(harness):
+    harness.detection = make_detection("buoy")
+    harness.detection.relative_offset_body.x = 0.6
+    result = harness.start_goal(mode="TOUCH_TARGET", target_class="buoy", timeout_sec=20.0)
+    harness.vx = 0.15
+    wait_for(lambda: harness.setpoints and harness.setpoints[-1].vx_des > 0.1)
+    time.sleep(0.5)
+    harness.x = 0.4
+    harness.detection = None
+    time.sleep(0.5)
+    assert not result.done()
+    harness.vx = 0.0  # stopped by the buoy
+    wait_for(lambda: harness.setpoints[-1].vx_des < 0.0)
+    harness.x = -0.3
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"
+
+
+def test_shot_waits_until_square_to_the_board(harness):
+    board = make_detection("heart")
+    board.relative_offset_body.x = 1.5
+    board.has_yaw, board.yaw_rad = True, math.radians(20.0)
+    harness.detection = board
+    result = harness.start_goal(
+        mode="ALIGN_SHOT", target_class="heart", timeout_sec=20.0, hold_duration_sec=0.3
+    )
+    time.sleep(1.0)
+    assert not result.done()
+    assert harness.setpoints[-1].yaw_des < -0.2  # turn right
+    board.yaw_rad = 0.0
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"
+
+
+def test_gate_is_crossed_above_the_measured_bar(harness):
+    gate = make_detection("gate", err_v=100.0)  # box from 50 to 150 px below the centre
+    gate.height_px = 100.0
+    gate.relative_offset_body.x = 3.0  # top at 1.0 + 3.0 * 50 / 620.5 = 1.24 m
+    harness.detection = gate
+    result = harness.start_goal(
+        mode="PASS_GATE", target_class="gate", timeout_sec=30.0, pos_tolerance=20.0,
+        clearance_dist_m=1.8, pass_surge_mps=0.45, pass_timeout_sec=15.0,
+    )
+    wait_for(lambda: harness.setpoints and harness.setpoints[-1].z_des < 0.95)
+    assert harness.setpoints[-1].z_des == pytest.approx(0.79, abs=0.02)
+    time.sleep(0.7)
+    assert harness.setpoints[-1].vx_des == 0.0  # not moving until at the crossing depth
+    harness.z = 0.79
+    wait_for(lambda: harness.setpoints[-1].vx_des > 0.4)
+    assert harness.setpoints[-1].z_des == pytest.approx(0.79, abs=0.02)
+    harness.x = 2.5  # 1.8 m would count as cleared, but the bar was 3 m away
+    time.sleep(0.4)
+    assert not result.done()
+    harness.x = 4.1
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"

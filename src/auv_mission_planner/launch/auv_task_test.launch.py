@@ -27,18 +27,15 @@ def generate_launch_description():
     )
     pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
-    use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="false")
+    use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="true")
     inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
     inference_port = DeclareLaunchArgument("inference_port", default_value="8765")
     bin_class = DeclareLaunchArgument("bin_class", default_value="0")
     target_marker_class = DeclareLaunchArgument("target_marker_class", default_value="1")
-    video_source = DeclareLaunchArgument(
-        "video_source",
-        default_value="0",
-        description="Camera index, device path, or video file for the camera this task uses",
-    )
+    front_camera = DeclareLaunchArgument("front_camera", default_value="/dev/auv_front_camera")
+    down_camera = DeclareLaunchArgument("down_camera", default_value="/dev/auv_down_camera")
     launch_vision = DeclareLaunchArgument("launch_vision", default_value="true")
-    launch_yolo = DeclareLaunchArgument("launch_yolo", default_value="true")
+    launch_yolo = DeclareLaunchArgument("launch_yolo", default_value="false")
     launch_bin_detection = DeclareLaunchArgument("launch_bin_detection", default_value="false")
 
     base = IncludeLaunchDescription(
@@ -52,7 +49,9 @@ def generate_launch_description():
             "inference_port": LaunchConfiguration("inference_port"),
             "bin_class": LaunchConfiguration("bin_class"),
             "target_marker_class": LaunchConfiguration("target_marker_class"),
-            "video_source": LaunchConfiguration("video_source"),
+            "objective_id": LaunchConfiguration("objective_id"),
+            "front_camera": LaunchConfiguration("front_camera"),
+            "down_camera": LaunchConfiguration("down_camera"),
             "launch_vision": LaunchConfiguration("launch_vision"),
             "launch_yolo": LaunchConfiguration("launch_yolo"),
             "launch_bin_detection": LaunchConfiguration("launch_bin_detection"),
@@ -85,7 +84,8 @@ def generate_launch_description():
             inference_port,
             bin_class,
             target_marker_class,
-            video_source,
+            front_camera,
+            down_camera,
             launch_vision,
             launch_yolo,
             launch_bin_detection,

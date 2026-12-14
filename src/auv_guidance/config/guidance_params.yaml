@@ -29,3 +29,60 @@ guidance_servo_server:
       desired_area_gate_px: 35000.0
       desired_area_torpedo_px: 16000.0
       desired_area_bin_px: 22000.0
+
+    # ---- Final stage of each task ----
+    # Values marked MEASURE depend on your vehicle or the course. Offsets are in metres.
+
+    camera: # focal length in pixels for a 640 px wide image, from camera calibration (MEASURE)
+      front_focal_px: 620.5
+      bottom_focal_px: 620.5
+
+    touch: # buoy
+      approach_speed_mps: 0.25
+      contact_speed_mps: 0.15
+      slow_within_m: 0.8            # use contact_speed_mps closer than this
+      contact_window_m: 0.4         # being stopped counts as contact only this close to the buoy
+      push_through_m: 0.3           # or: drive this far past the buoy's measured position...
+      max_offset_m: 0.15            # ...if it was this well centred when last measured
+      blind_within_m: 0.8           # the buoy may leave the view closer than this
+      max_travel_m: 2.5             # limit when the buoy's range is unknown
+      max_depth_change_m: 0.6       # from the waypoint's depth
+      nose_ahead_of_camera_m: 0.0   # MEASURE: front of the vehicle to the camera lens
+      back_off_m: 0.6
+      back_off_speed_mps: 0.2
+
+    drop: # marker into bin; used only while the Pi reports height above the floor
+      tol_m: 0.08
+      max_speed_mps: 0.06
+      max_tilt_deg: 5.0
+      dropper_forward_m: 0.0        # MEASURE: dropper position from the downward camera, + forward
+      dropper_right_m: 0.0          # MEASURE: + right
+      camera_above_dvl_m: 0.0       # MEASURE: downward camera lens above the DVL face
+      target_height_m: 0.0          # MEASURE: height of the marker/bin target above the floor
+
+    shot: # torpedo
+      range_m: 1.5                  # the whole board must fit in the image at this range
+      range_tol_m: 0.25
+      side_tol_m: 0.06
+      height_tol_m: 0.06
+      angle_tol_deg: 8.0
+      max_speed_mps: 0.06
+      align_speed_mps: 0.2
+      max_depth_change_m: 0.6
+      launcher_right_m: 0.0         # MEASURE: launcher position from the front camera, + right
+      launcher_below_m: 0.0         # MEASURE: + below
+
+    bar: # L-bar; needs real_gate_width below, otherwise the waypoint's depth is kept
+      clearance_m: 0.45             # depth sensor to the lowest part of the vehicle, plus a margin (MEASURE)
+      min_depth_m: 0.3
+      past_bar_m: 1.0               # vehicle length plus a margin
+      max_tilt_deg: 3.0             # ignore height measurements while tilted more than this
+
+object_detector:
+  ros__parameters:
+    # Real widths in metres, used to measure range (MEASURE). 0.0 = unknown, range not used.
+    real_buoy_width: 0.20
+    real_gate_width: 0.0
+    real_torpedo_width: 0.0         # the whole board
+    real_heart_width: 0.0           # needed only if the board's width is unknown
+    real_octagon_width: 0.0

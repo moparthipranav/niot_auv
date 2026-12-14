@@ -5,14 +5,15 @@ import time
 import pytest
 import rclpy
 import yaml
-from rclpy.action import ActionServer, CancelResponse
+from py_trees.common import Status
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from auv_interfaces.action import ExecuteGuidance
-from auv_interfaces.msg import ControlStatus
+from auv_interfaces.msg import ControlStatus, TargetDetection, TargetDetectionArray
 from auv_mission_planner.bt_pytrees.bt_mission_planner_pytrees import BTPyTreesPlannerNode
 
 
@@ -29,22 +30,38 @@ class World:
     def __init__(self):
         self.x = 0.0
         self.odom_on = True
+        self.dvl_locked = None  # None: nothing published, as with simulators
+        self.accept_delay = 0.0
+        self.goal_sec = 0.0
         self.finish_modes = set()  # modes that reach their goal immediately
         self.fail_surface = False
         self.goals = []
+        self.canceled = []
         self.enables = []
+        self.cameras = []  # each change of the active camera
         group = ReentrantCallbackGroup()
         self.node = rclpy.create_node("planner_test_world")
         self.odom_pub = self.node.create_publisher(Odometry, "/odometry/filtered", 10)
         self.status_pub = self.node.create_publisher(ControlStatus, "/control/status", 10)
+        self.dvl_pub = self.node.create_publisher(Bool, "/navigation/dvl_locked", 10)
         self.node.create_subscription(
             Bool, "/control/enable", lambda msg: self.enables.append(msg.data), 10
         )
+        self.node.create_subscription(String, "/vision/active_camera", self._camera, 10)
         self.node.create_timer(0.03, self._publish)
         self.server = ActionServer(
             self.node, ExecuteGuidance, "/guidance/execute", self._execute,
-            cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=group,
+            goal_callback=self._accept, cancel_callback=lambda _: CancelResponse.ACCEPT,
+            callback_group=group,
         )
+
+    def _camera(self, msg):
+        if self.cameras[-1:] != [msg.data]:
+            self.cameras.append(msg.data)
+
+    def _accept(self, _):
+        time.sleep(self.accept_delay)
+        return GoalResponse.ACCEPT
 
     def modes(self):
         return [goal.mode for goal in self.goals]
@@ -56,6 +73,8 @@ class World:
             odom.pose.pose.position.z = 1.0
             odom.pose.pose.orientation.w = 1.0
             self.odom_pub.publish(odom)
+        if self.dvl_locked is not None:
+            self.dvl_pub.publish(Bool(data=self.dvl_locked))
         self.status_pub.publish(ControlStatus(enabled=True, status_msg="Running"))
 
     def _execute(self, handle):
@@ -66,11 +85,13 @@ class World:
             handle.abort()
             return result
         if mode == "SURFACE_OCTAGON" or mode in self.finish_modes:
+            time.sleep(self.goal_sec)
             handle.succeed()
             return ExecuteGuidance.Result(success=True, outcome_code="REACHED")
         while rclpy.ok() and not handle.is_cancel_requested:
             time.sleep(0.01)
         if rclpy.ok():
+            self.canceled.append(mode)
             handle.canceled()
         return result
 
@@ -80,7 +101,7 @@ def start(tmp_path):
     """Return a function that starts the planner with the given settings."""
     cleanup = []
 
-    def _start(objective_id="", **world_settings):
+    def _start(objective_id="", mission=None, objectives=None, **world_settings):
         config = {
             "mission": {
                 "total_timeout_sec": 100.0,
@@ -98,6 +119,8 @@ def start(tmp_path):
                 "timeout_sec": 60.0,
             }],
         }
+        config["mission"].update(mission or {})
+        config["objectives"] = objectives or config["objectives"]
         path = tmp_path / "mission.yaml"
         path.write_text(yaml.safe_dump({"bt_mission_planner": {"ros__parameters": config}}))
         rclpy.init(
@@ -182,3 +205,192 @@ def test_single_task_surfaces_in_place(start):
     assert world.modes() == ["FOLLOW_PATH", "SURFACE_OCTAGON"]
     surface = world.goals[1].target_pose.pose.position
     assert (surface.x, surface.y) == (0.0, 0.0)
+
+
+def test_lasting_dvl_loss_aborts(start):
+    world, planner = start(mission={"dvl_lost_abort_sec": 1.0}, dvl_locked=True)
+    world.dvl_locked = False
+    wait_for(lambda: planner._bb["abort_reason"] == "DVL_LOST")
+    wait_for(lambda: "SURFACE_OCTAGON" in world.modes())
+
+
+def test_short_dvl_loss_does_not_abort(start):
+    world, planner = start(mission={"dvl_lost_abort_sec": 1.0}, dvl_locked=True)
+    for _ in range(3):  # each gap is tolerated and the timer restarts on lock
+        world.dvl_locked = False
+        time.sleep(0.6)
+        world.dvl_locked = True
+        time.sleep(0.2)
+    assert planner._bb["abort_reason"] == ""
+    assert world.modes() == ["FOLLOW_PATH"]
+
+
+def test_dvl_unlocked_before_start_gets_full_allowance(start):
+    world, planner = start(mission={"dvl_lost_abort_sec": 1.5})
+    planner._bb["dvl_lost_since"] = time.monotonic() - 60.0  # unlocked on deck
+    time.sleep(0.5)
+    assert planner._bb["abort_reason"] == ""
+    wait_for(lambda: planner._bb["abort_reason"] == "DVL_LOST")
+
+
+# From x=0 the octagon (4, 1) is 4.12 m away: 8.2 s of travel at 0.5 m/s, plus 1 s fixed.
+RESERVE = {"octagon_reserve_speed_mps": 0.5, "octagon_reserve_fixed_sec": 1.0}
+
+
+def objective(name):
+    return {"id": name, "type": "PATH", "timeout_sec": 60.0,
+            "waypoint": {"x": 2.0, "y": 0.0, "z": 1.0}}
+
+
+def test_objectives_stop_in_time_for_octagon(start):
+    world, planner = start(
+        mission={"total_timeout_sec": 11.5, **RESERVE},
+        objectives=[objective("first"), objective("second")],
+        finish_modes={"TRANSIT_POSE"},
+    )
+    time.sleep(1.0)
+    assert world.modes() == ["FOLLOW_PATH"]  # not interrupted early
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE")
+    # The running objective is cancelled, the second never starts, and it is not an abort
+    assert world.modes() == ["FOLLOW_PATH", "TRANSIT_POSE", "SURFACE_OCTAGON"]
+    assert world.canceled == ["FOLLOW_PATH"]
+    assert planner._bb["abort_reason"] == ""
+
+
+def test_reserve_grows_with_distance_and_spares_active_payload(start):
+    world, planner = start(mission=RESERVE)
+    assert planner._octagon_reserve_sec(planner._bb) == pytest.approx(9.25, abs=0.1)
+    world.x = 4.0
+    wait_for(lambda: planner._octagon_reserve_sec(planner._bb) == pytest.approx(3.0, abs=0.1))
+
+    bb = dict(planner._bb, mission_start_mono=time.monotonic() - 99.0)
+    assert not planner._must_go_to_octagon(dict(bb, active_stage="task:PAYLOAD"), "task")
+    assert planner._must_go_to_octagon(dict(bb, active_stage="task:PAYLOAD"), "next")
+    assert planner._must_go_to_octagon(dict(bb, active_stage="task:SERVO"), "task")
+
+
+def test_single_task_ignores_octagon_reserve(start):
+    world, planner = start(objective_id="task", mission={"octagon_reserve_fixed_sec": 99.0})
+    time.sleep(0.5)
+    assert world.modes() == ["FOLLOW_PATH"]
+    assert world.canceled == []
+
+
+def test_goal_halted_before_acceptance_is_still_cancelled(start):
+    world, planner = start()
+    leaf = next(b for b in planner._tree.root.iterate() if b.name == "FollowOrangePath")
+    world.accept_delay = 0.5
+    leaf.initialise()
+    leaf.terminate(Status.INVALID)
+    wait_for(lambda: len(world.canceled) == 1)
+
+
+def test_camera_follows_the_running_task(start):
+    bin_task = {
+        "id": "bin", "type": "BIN_DROP", "target_class": "bin", "timeout_sec": 60.0,
+        "waypoint": {"x": 1.0, "y": 0.0, "z": 1.0},
+    }
+    world, planner = start(
+        objectives=[objective("first"), bin_task],
+        finish_modes={"FOLLOW_PATH", "TRANSIT_POSE", "SEARCH_SWEEP", "VISUAL_SERVO"},
+        goal_sec=0.3,
+    )
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE", timeout_sec=20.0)
+    wait_for(lambda: world.cameras[-1] == "none")
+    # A first "none" may be missed if discovery is slower than the start of the mission
+    assert [c for i, c in enumerate(world.cameras) if i or c != "none"] == ["front", "bottom", "none"]
+
+
+def test_abort_stops_the_camera(start):
+    world, planner = start()
+    wait_for(lambda: world.cameras[-1:] == ["front"])
+    world.x = 7.0
+    wait_for(lambda: world.cameras[-1] == "none")
+
+
+def test_no_camera_before_the_mission_is_active(start):
+    world, planner = start()
+    planner._bb["mission_active"] = False
+    assert planner._active_camera() == "none"
+
+
+def test_late_frames_from_the_other_camera_are_ignored(start):
+    _, planner = start(objective_id="task", objectives=[dict(objective("task"), camera="bottom")])
+    frame = TargetDetectionArray(detections=[TargetDetection(class_name="bin", confidence=0.9)])
+    frame.header.frame_id = "front_camera"
+    planner._vision_cb(frame)
+    assert planner._bb["latest_targets"] == [] and planner._bb["last_bin_pose"] is None
+    frame.header.frame_id = "bottom_camera"
+    planner._vision_cb(frame)
+    assert len(planner._bb["latest_targets"]) == 1 and planner._bb["last_bin_pose"] is not None
+
+
+ALL_MODES = {"TRANSIT_POSE", "SEARCH_SWEEP", "VISUAL_SERVO", "TOUCH_TARGET", "ALIGN_SHOT"}
+
+
+@pytest.mark.parametrize("stage, mode, target", [
+    ({"touch": {"enabled": True}}, "TOUCH_TARGET", "buoy"),
+    ({"shot": {"enabled": True}}, "ALIGN_SHOT", "heart"),
+])
+def test_final_stage_runs_after_alignment(start, stage, mode, target):
+    task = {"id": "task", "type": "X", "target_class": "buoy", "timeout_sec": 60.0,
+            "waypoint": {"x": 1.0, "y": 0.0, "z": 1.0}, **stage}
+    world, planner = start(objective_id="task", objectives=[task], finish_modes=ALL_MODES)
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE")
+    assert world.modes() == ["TRANSIT_POSE", "SEARCH_SWEEP", "VISUAL_SERVO", mode, "SURFACE_OCTAGON"]
+    assert world.goals[3].target_class == target
+
+
+OCTAGON_CHECK = {"octagon_check": {"camera": "front", "target_class": "octagon"}}
+
+
+def see_octagon(planner, x, y, count=6):
+    """Feed sightings of an octagon at map position (x, y); the vehicle is at (0, 0) facing +x."""
+    det = TargetDetection(class_name="octagon", confidence=0.9, center_u_px=320.0, width_px=200.0)
+    det.relative_offset_body.x, det.relative_offset_body.y = x, y
+    frame = TargetDetectionArray(image_width=640, detections=[det])
+    frame.header.frame_id = "front_camera"
+    for _ in range(count):
+        planner._vision_cb(frame)
+
+
+def test_surfaces_under_the_octagon_seen_by_camera(start):
+    world, planner = start(mission=OCTAGON_CHECK, finish_modes={"FOLLOW_PATH"})
+    see_octagon(planner, 3.0, 2.0)
+    assert planner._bb["octagon_seen_at"] is None  # only while heading for the octagon
+    world.finish_modes.add("FOLLOW_PATH")
+    wait_for(lambda: planner._bb["active_stage"] == "OCTAGON_TRANSIT")
+    wait_for(lambda: world.cameras[-1:] == ["front"])
+    see_octagon(planner, 3.0, 2.0)
+    assert planner._bb["octagon_seen_at"] == {"x": pytest.approx(3.0), "y": pytest.approx(2.0)}
+    # The transit in progress is not answered by the stub, so let the rest of the tree finish
+    world.finish_modes.add("TRANSIT_POSE")
+    leaf = next(b for b in planner._tree.root.iterate() if b.name == "TransitToPose")
+    leaf._done_status = Status.SUCCESS
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE")
+    assert world.modes()[-2:] == ["TRANSIT_POSE", "SURFACE_OCTAGON"]
+    assert "LOOK_AROUND" not in world.modes()  # already seen on the way
+    for goal in world.goals[-2:]:
+        assert (goal.target_pose.pose.position.x, goal.target_pose.pose.position.y) == (3.0, 2.0)
+    assert world.goals[-2].target_pose.pose.position.z == 1.2
+
+
+def test_unseen_octagon_is_looked_for_then_surfaces_at_the_waypoint(start):
+    world, planner = start(
+        mission=OCTAGON_CHECK, finish_modes={"FOLLOW_PATH", "TRANSIT_POSE", "LOOK_AROUND"}
+    )
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE")
+    assert world.modes() == ["FOLLOW_PATH", "TRANSIT_POSE", "LOOK_AROUND", "SURFACE_OCTAGON"]
+    assert world.goals[-1].target_pose.pose.position.x == 4.0
+
+
+def test_implausible_octagon_sightings_are_rejected(start):
+    _, planner = start(mission=OCTAGON_CHECK)
+    planner._bb["active_stage"] = "OCTAGON_LOOK"
+    planner._octagon_cfg = {**planner._octagon_cfg, "max_correction_m": 2.5}
+    for x, y in ((1.0, -1.0), (6.1, 1.0)):  # too far from the waypoint; outside the walls
+        planner._bb["active_stage"] = "OCTAGON_LOOK"
+        see_octagon(planner, x, y)
+    see_octagon(planner, 3.0, 1.0, count=3)  # plausible, but too few
+    assert len(planner._octagon_sightings) <= 3
+    assert planner._bb["octagon_seen_at"] is None
