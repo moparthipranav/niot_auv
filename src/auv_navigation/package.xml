@@ -2,7 +2,7 @@
 <package format="3">
   <name>auv_navigation</name>
   <version>0.1.0</version>
-  <description>Pi 5 UDP sensor bridge and underwater odometry fusion for NIOT AUV.</description>
+  <description>Raspberry Pi UART bridges and underwater odometry fusion for NIOT AUV.</description>
   <maintainer email="faculty@todo.todo">faculty</maintainer>
   <license>TODO</license>
 
@@ -13,6 +13,7 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>auv_interfaces</exec_depend>
+  <exec_depend>python3-serial</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

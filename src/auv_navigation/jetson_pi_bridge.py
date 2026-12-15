@@ -1,12 +1,10 @@
-"""Jetson <-> Raspberry Pi 4 UDP bridge.
+"""Jetson <-> Raspberry Pi 4 UART bridge.
 
-- Subscribes to /guidance/setpoint and /control/enable and forwards them to Pi 4 (UDP :5006)
-- Receives Pi 4 odometry, ControlStatus, and PWMs (UDP :5005) and publishes
+- Subscribes to /guidance/setpoint and /control/enable and forwards them to Pi 4 over UART.
+- Receives Pi 4 odometry, ControlStatus, and PWMs over UART and publishes
   /odometry/filtered, /control/status, /navigation/dvl_locked, /navigation/altitude, and /thrusters/pwm on Jetson.
 """
-import json
 import math
-import socket
 import threading
 
 import rclpy
@@ -16,6 +14,7 @@ from rclpy.node import Node
 from std_msgs.msg import Bool, Float32, Int32, Int32MultiArray
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint
+from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 
 
 def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
@@ -38,15 +37,11 @@ class JetsonPiBridge(Node):
     def __init__(self) -> None:
         super().__init__("jetson_pi_bridge")
 
-        self.declare_parameter("listen_ip", "0.0.0.0")
-        self.declare_parameter("odom_udp_port", 5005)
-        self.declare_parameter("pi_ip", "192.168.10.2")
-        self.declare_parameter("pi_cmd_port", 5006)
+        self.declare_parameter("serial_port", "/dev/ttyTHS1")
+        self.declare_parameter("serial_baud", 460800)
 
-        self._listen_ip = str(self.get_parameter("listen_ip").value)
-        self._odom_port = int(self.get_parameter("odom_udp_port").value)
-        self._pi_ip = str(self.get_parameter("pi_ip").value)
-        self._pi_cmd_port = int(self.get_parameter("pi_cmd_port").value)
+        self._serial_port = str(self.get_parameter("serial_port").value)
+        self._serial_baud = int(self.get_parameter("serial_baud").value)
 
         self._odom_pub = self.create_publisher(Odometry, "/odometry/filtered", 10)
         self._status_pub = self.create_publisher(ControlStatus, "/control/status", 10)
@@ -55,32 +50,32 @@ class JetsonPiBridge(Node):
         self._altitude_pub = self.create_publisher(Float32, "/navigation/altitude", 10)
         self._warned_no_dvl_field = False
 
-        self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        import serial
+
+        self._serial = serial.Serial(
+            self._serial_port, self._serial_baud, timeout=0.1, write_timeout=0.5
+        )
+        self._serial_write_lock = threading.Lock()
         self.create_subscription(MotionSetpoint, "/guidance/setpoint", self._setpoint_cb, 10)
         self.create_subscription(Bool, "/control/enable", self._enable_cb, 10)
         self.create_subscription(Int32, "/gripper/pwm", self._gripper_cb, 10)
 
         self._stop = threading.Event()
-        self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._rx_sock.bind((self._listen_ip, self._odom_port))
-        self._rx_sock.settimeout(0.2)
-
-        self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
+        self._rx_thread = threading.Thread(target=self._serial_rx_loop, daemon=True)
         self._rx_thread.start()
         self.get_logger().info(
-            f"Jetson-Pi bridge active: rx={self._listen_ip}:{self._odom_port}, "
-            f"tx={self._pi_ip}:{self._pi_cmd_port}"
+            f"Jetson-Pi UART bridge active: {self._serial_port} at {self._serial_baud} baud"
         )
 
-    def _send_udp(self, payload: dict) -> None:
+    def _send_packet(self, payload: dict) -> None:
         try:
-            self._tx_sock.sendto(json.dumps(payload).encode("utf-8"), (self._pi_ip, self._pi_cmd_port))
-        except OSError as exc:
-            self.get_logger().warn(f"UDP send to Pi failed: {exc}")
+            with self._serial_write_lock:
+                self._serial.write(encode_packet(payload))
+        except (OSError, ValueError) as exc:
+            self.get_logger().warn(f"UART send to Pi failed: {exc}")
 
     def _setpoint_cb(self, msg: MotionSetpoint) -> None:
-        self._send_udp({
+        self._send_packet({
             "type": "setpoint",
             "valid": bool(msg.valid),
             "mode": str(msg.mode),
@@ -92,29 +87,26 @@ class JetsonPiBridge(Node):
         })
 
     def _enable_cb(self, msg: Bool) -> None:
-        self._send_udp({
+        self._send_packet({
             "type": "enable",
             "enabled": bool(msg.data),
         })
 
     def _gripper_cb(self, msg: Int32) -> None:
-        self._send_udp({
+        self._send_packet({
             "type": "gripper",
             "pwm": int(msg.data),
         })
 
-    def _rx_loop(self) -> None:
+    def _serial_rx_loop(self) -> None:
         while not self._stop.is_set() and rclpy.ok():
             try:
-                raw, _ = self._rx_sock.recvfrom(4096)
-            except socket.timeout:
-                continue
+                raw = self._serial.read_until(b"\n", MAX_PACKET_BYTES + 1)
             except OSError:
                 break
 
-            try:
-                pkt = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            pkt = decode_packet(raw)
+            if pkt is None:
                 continue
 
             stamp = self.get_clock().now().to_msg()
@@ -173,11 +165,7 @@ class JetsonPiBridge(Node):
     def shutdown(self) -> None:
         self._stop.set()
         try:
-            self._rx_sock.close()
-        except OSError:
-            pass
-        try:
-            self._tx_sock.close()
+            self._serial.close()
         except OSError:
             pass
         self._rx_thread.join(timeout=1.0)

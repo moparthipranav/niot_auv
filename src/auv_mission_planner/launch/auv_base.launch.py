@@ -44,9 +44,12 @@ def generate_launch_description():
             "mission_config.yaml",
         ),
     )
-    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
-    odom_udp_port = DeclareLaunchArgument("odom_udp_port", default_value="5005")
-    pi_cmd_port = DeclareLaunchArgument("pi_cmd_port", default_value="5006")
+    serial_port = DeclareLaunchArgument(
+        "serial_port",
+        default_value="/dev/ttyTHS1",
+        description="Jetson UART device connected to the Raspberry Pi",
+    )
+    serial_baud = DeclareLaunchArgument("serial_baud", default_value="460800")
 
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     yolo_conf = DeclareLaunchArgument("yolo_conf", default_value="0.45")
@@ -88,9 +91,8 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration("launch_bridge")),
         parameters=[
             {
-                "pi_ip": LaunchConfiguration("pi_ip"),
-                "odom_udp_port": LaunchConfiguration("odom_udp_port"),
-                "pi_cmd_port": LaunchConfiguration("pi_cmd_port"),
+                "serial_port": LaunchConfiguration("serial_port"),
+                "serial_baud": LaunchConfiguration("serial_baud"),
             }
         ],
     )
@@ -166,9 +168,8 @@ def generate_launch_description():
     return LaunchDescription(
         [
             mission_config,
-            pi_ip,
-            odom_udp_port,
-            pi_cmd_port,
+            serial_port,
+            serial_baud,
             yolo_model_path,
             yolo_conf,
             yolo_device,

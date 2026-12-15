@@ -10,7 +10,8 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     pkg_share = get_package_share_directory("auv_mission_planner")
 
-    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
+    serial_port = DeclareLaunchArgument("serial_port", default_value="/dev/ttyTHS1")
+    serial_baud = DeclareLaunchArgument("serial_baud", default_value="460800")
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     down_camera = DeclareLaunchArgument(
         "down_camera",
@@ -35,7 +36,8 @@ def generate_launch_description():
         launch_arguments={
             "objective_id": "marker_bin_drop",
             "skip_transit": LaunchConfiguration("skip_transit"),
-            "pi_ip": LaunchConfiguration("pi_ip"),
+            "serial_port": LaunchConfiguration("serial_port"),
+            "serial_baud": LaunchConfiguration("serial_baud"),
             "yolo_model_path": LaunchConfiguration("yolo_model_path"),
             "launch_vision": "true",
             "down_camera": LaunchConfiguration("down_camera"),
@@ -51,7 +53,8 @@ def generate_launch_description():
 
     return LaunchDescription(
         [
-            pi_ip,
+            serial_port,
+            serial_baud,
             yolo_model_path,
             down_camera,
             launch_yolo,

@@ -224,6 +224,10 @@ ros2 run auv_mission_planner reactive_control_layer --ros-args \
   -p serial_baud:=115200
 ```
 
+This is the legacy binary-frame controller path. It must not be run at the
+same time as `jetson_pi_bridge` or `auv_sensors` on the same UART; those nodes
+use a different newline-delimited JSON protocol.
+
 When `/mission/active_task` is `dropper`, the dropper node selects `dropper` as
 the reactive controller source and publishes its movement requests on
 `/control/requests/dropper`. The controller publishes the selected command on

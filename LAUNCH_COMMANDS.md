@@ -1,9 +1,14 @@
 # NIOT SAVe AUV — Launch & Testing Commands
 
-Replace these placeholders with your board IPs before running:
+Replace the YOLO placeholder with your board IP before running:
 - `<YOLO_JETSON_IP>` — e.g. `10.36.144.164` or `192.168.55.100`
-- `<MISSION_JETSON_IP>` — Mission Planner Jetson IP (`hostname -I`)
-- `<PI4_IP>` — e.g. `192.168.10.2`
+
+The Mission Jetson and Raspberry Pi communicate over UART, not Wi-Fi. Connect
+Jetson TX to Pi RX, Jetson RX to Pi TX, and share ground. Use 3.3 V TTL UART
+only (never RS-232 or 5 V); enable the UART hardware and disable its serial
+console on the Pi. The default devices are `/dev/ttyTHS1` on Jetson and
+`/dev/serial0` on Pi, at 460800 baud. Override these if your boards expose
+different UART device names.
 
 ---
 
@@ -41,22 +46,34 @@ sudo pigpiod
 
 ### Real Pool / Tank Test (INS + DVL + Bar30 + Trims + Thrusters)
 ```bash
-python3 pi4_control_daemon.py --jetson-ip <MISSION_JETSON_IP>
+python3 pi4_control_daemon.py --serial-port /dev/serial0 --serial-baud 460800
 ```
 
 ### Air / Bench Test (Real Sensors, No Buoyancy Trims)
 ```bash
-python3 pi4_control_daemon.py --jetson-ip <MISSION_JETSON_IP> --no-trim
+python3 pi4_control_daemon.py --serial-port /dev/serial0 --serial-baud 460800 --no-trim
 ```
 
 ### Bench Test Without Sensors (Fake Odometry, Thrusters Active)
 ```bash
-python3 pi4_control_daemon.py --jetson-ip <MISSION_JETSON_IP> --fake-odom --no-trim
+python3 pi4_control_daemon.py --serial-port /dev/serial0 --serial-baud 460800 --fake-odom --no-trim
 ```
 
 ### Safe Dry-Run (No `pigpio` Output, Props Never Spin)
 ```bash
-python3 pi4_control_daemon.py --jetson-ip <MISSION_JETSON_IP> --fake-odom --no-trim --dry-run
+python3 pi4_control_daemon.py --serial-port /dev/serial0 --serial-baud 460800 --fake-odom --no-trim --dry-run
+```
+
+### Raspberry Pi 5 alternative
+
+For the Pi 5 I/O daemon, use the same UART wiring and baud rate:
+```bash
+python3 pi5_io_daemon.py --serial-port /dev/serial0 --serial-baud 460800
+```
+On the Jetson, run its ROS bridge with the matching UART:
+```bash
+ros2 run auv_navigation auv_sensors --ros-args \
+  -p serial_port:=/dev/ttyTHS1 -p serial_baud:=460800
 ```
 
 ---
@@ -89,7 +106,8 @@ ros2 launch auv_mission_planner auv_full.launch.py \
   inference_port:=8765 \
   bin_class:=0 \
   target_marker_class:=1 \
-  pi_ip:=<PI4_IP>
+  serial_port:=/dev/ttyTHS1 \
+  serial_baud:=460800
 ```
 
 ### B. Bin-Dropping Test WITH Transit (`TRANSIT -> FIND BIN -> ALIGN MARKER -> DROP -> SURFACE`)
@@ -102,7 +120,8 @@ ros2 launch auv_mission_planner auv_bin_drop_test.launch.py \
   inference_port:=8765 \
   bin_class:=0 \
   target_marker_class:=1 \
-  pi_ip:=<PI4_IP> \
+  serial_port:=/dev/ttyTHS1 \
+  serial_baud:=460800 \
   skip_transit:=false
 ```
 
@@ -116,7 +135,8 @@ ros2 launch auv_mission_planner auv_bin_drop_test.launch.py \
   inference_port:=8765 \
   bin_class:=0 \
   target_marker_class:=1 \
-  pi_ip:=<PI4_IP> \
+  serial_port:=/dev/ttyTHS1 \
+  serial_baud:=460800 \
   skip_transit:=true
 ```
 
@@ -128,7 +148,8 @@ ros2 launch auv_mission_planner auv_task_test.launch.py \
   use_remote_yolo:=true \
   inference_host:=<YOLO_JETSON_IP> \
   inference_port:=8765 \
-  pi_ip:=<PI4_IP> \
+  serial_port:=/dev/ttyTHS1 \
+  serial_baud:=460800 \
   skip_transit:=false
 ```
 

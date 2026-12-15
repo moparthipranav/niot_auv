@@ -5,7 +5,7 @@ package_name = "auv_navigation"
 setup(
     name=package_name,
     version="0.1.0",
-    py_modules=["auv_sensors", "odometry_fusion", "jetson_pi_bridge"],
+    py_modules=["auv_sensors", "odometry_fusion", "jetson_pi_bridge", "serial_json"],
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
@@ -15,7 +15,7 @@ setup(
     zip_safe=True,
     maintainer="faculty",
     maintainer_email="faculty@todo.todo",
-    description="Pi 5 UDP sensor bridge and underwater odometry fusion.",
+    description="UART bridges and underwater odometry fusion for NIOT AUV.",
     license="TODO",
     entry_points={
         "console_scripts": [

@@ -1,11 +1,23 @@
 # NIOT AUV ROS 2 Workspace
 
 This repository contains the ROS 2 software for the NIOT AUV mission, vision,
-control, and simulation workflows. The main mission-planner path turns mission
-and perception state into `geometry_msgs/msg/Twist` requests, arbitrates those
-requests in the reactive control layer, then publishes the selected command for
-logging and sends a serial frame to the vehicle controller when UART is
-available. Simulation launches bridge selected commands to Gazebo instead.
+control, and simulation workflows. Mission and perception nodes publish
+`geometry_msgs/msg/Twist` requests. The legacy reactive-control path sends its
+own compact binary UART frames; the setpoint-based Pi 4 path exchanges
+newline-delimited JSON with `pi4_control_daemon.py` through
+`jetson_pi_bridge`. Simulation launches bridge selected commands to Gazebo
+instead.
+
+The Pi 4 mission-control path (`jetson_pi_bridge` and `pi4_control_daemon.py`)
+and the alternate Pi 5 sensor/I/O path communicate with the Mission Jetson over
+UART using newline-delimited JSON. Defaults are `/dev/ttyTHS1` on Jetson and
+`/dev/serial0` on the Pi, both at 460800 baud; all are configurable in the
+launch arguments or daemon CLI. Connect TX-to-RX in both directions and share
+ground. Use 3.3 V TTL UART (not RS-232 or 5 V), enable the Pi UART, and disable
+its serial console. Do not run another process such as
+`reactive_control_layer` on the same Jetson UART at the same time.
+The reactive controller's binary frame protocol is not compatible with the
+JSON protocol used by the Pi 4/Pi 5 I/O daemons; run only one controller path.
 
 ## Packages
 

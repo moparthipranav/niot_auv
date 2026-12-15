@@ -9,18 +9,18 @@ auv_waypoint_gyro_fixed_v3_2.py / auv_step_trajectory_gyro_fixed_2.py.
 Runs purely on Python + numpy + pigpio (no ROS 2 needed on Pi 4):
 - Reads INS (/dev/ttyUSB1), DVL (/dev/ttyUSB0), and Bar30 (I2C)
 - Computes local 30 Hz odometry (gyro-integrated yaw + DVL spin-freeze)
-- Receives /guidance/setpoint and /control/enable over UDP from Jetson (:5006)
+- Receives /guidance/setpoint and /control/enable over UART from Jetson
 - Drives pigpio ESC pins [27, 22, 12, 18, 4, 17] with 8 s arming & failsafe
-- Streams odometry + ControlStatus + PWMs back to Jetson over UDP (:5005)
+- Streams odometry + ControlStatus + PWMs back to Jetson over UART
 """
 import argparse
-import json
 import math
 import signal
-import socket
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
+
+from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 
 INS_PORT = '/dev/ttyUSB1'
 DVL_PORT = '/dev/ttyUSB0'
@@ -256,38 +256,35 @@ def bar30_reader(state: SharedState, stop: threading.Event) -> None:
         print(f'[BAR30] Fatal: {exc}')
 
 
-def udp_cmd_listener(port: int, state: SharedState, stop: threading.Event) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(('0.0.0.0', port))
-    sock.settimeout(0.1)
-    print(f'[UDP] Listening for Jetson setpoints on 0.0.0.0:{port}')
+def uart_cmd_listener(uart, state: SharedState, stop: threading.Event) -> None:
+    print('[UART] Listening for Jetson setpoints')
     last_en = None
     last_grip = None
-    try:
-        while not stop.is_set():
-            try:
-                data, addr = sock.recvfrom(4096)
-                pkt = json.loads(data.decode('utf-8'))
-                if isinstance(pkt, dict):
-                    state.update_command(pkt)
-                    msg_type = pkt.get('type')
-                    if msg_type == 'enable':
-                        en_val = bool(pkt.get('enabled', False))
-                        if en_val != last_en:
-                            print(f'[RX {addr[0]}] enable={en_val}', flush=True)
-                            last_en = en_val
-                    elif msg_type == 'gripper':
-                        g_val = int(pkt.get('pwm', NEUTRAL_PWM))
-                        if g_val != last_grip:
-                            print(f'[RX {addr[0]}] gripper_pwm={g_val} us', flush=True)
-                            last_grip = g_val
-            except socket.timeout:
-                continue
-            except (ValueError, UnicodeDecodeError):
-                continue
-    finally:
-        sock.close()
+    while not stop.is_set():
+        try:
+            raw = uart.read_until(b'\n', MAX_PACKET_BYTES + 1)
+        except OSError as exc:
+            print(f'[UART] Read failed: {exc}', flush=True)
+            stop.set()
+            break
+        pkt = decode_packet(raw)
+        if pkt is None:
+            continue
+        try:
+            state.update_command(pkt)
+        except (TypeError, ValueError):
+            continue
+        msg_type = pkt.get('type')
+        if msg_type == 'enable':
+            en_val = bool(pkt.get('enabled', False))
+            if en_val != last_en:
+                print(f'[UART RX] enable={en_val}', flush=True)
+                last_en = en_val
+        elif msg_type == 'gripper':
+            g_val = int(pkt.get('pwm', NEUTRAL_PWM))
+            if g_val != last_grip:
+                print(f'[UART RX] gripper_pwm={g_val} us', flush=True)
+                last_grip = g_val
 
 
 def apply_deadband_comp(pwm_val: float) -> float:
@@ -304,9 +301,8 @@ def apply_deadband_comp(pwm_val: float) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description='Pi 4 Pool-Tuned Odometry + Control Daemon')
-    parser.add_argument('--jetson-ip', default='192.168.10.1', help='Mission Planner Jetson IP')
-    parser.add_argument('--odom-port', type=int, default=5005, help='UDP port to send odom/status to Jetson')
-    parser.add_argument('--cmd-port', type=int, default=5006, help='UDP port to receive setpoints/enable')
+    parser.add_argument('--serial-port', default='/dev/serial0', help='UART connected to the Jetson')
+    parser.add_argument('--serial-baud', type=int, default=460800, help='UART baud rate')
     parser.add_argument('--rate-hz', type=float, default=30.0, help='Control & odometry rate')
     parser.add_argument('--arm-wait-s', type=float, default=8.0, help='ESC neutral arming time')
     parser.add_argument('--no-gyro-yaw', action='store_true', help='Use INS $PRDID yaw instead of integrated GyroZ')
@@ -318,6 +314,9 @@ def main() -> None:
     parser.add_argument('--dry-run', action='store_true', help='Disable pigpio hardware output')
     args = parser.parse_args()
 
+    import serial
+
+    uart = serial.Serial(args.serial_port, args.serial_baud, timeout=0.1, write_timeout=0.5)
     use_gyro_yaw = not args.no_gyro_yaw
     state = SharedState()
     stop = threading.Event()
@@ -340,7 +339,7 @@ def main() -> None:
         pi.set_servo_pulsewidth(GRIPPER_PIN, int(clamp(gripper_pwm, 1000, 2000)))
 
     threads = [
-        threading.Thread(target=udp_cmd_listener, args=(args.cmd_port, state, stop), daemon=True),
+        threading.Thread(target=uart_cmd_listener, args=(uart, state, stop), daemon=True),
     ]
     if not args.fake_odom:
         threads.extend([
@@ -353,7 +352,6 @@ def main() -> None:
     for t in threads:
         t.start()
 
-    tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     period = 1.0 / max(args.rate_hz, 1.0)
     start_mono = time.monotonic()
     last_mono = start_mono
@@ -739,7 +737,7 @@ def main() -> None:
                 },
                 'pwms': current_pwms + [gripper_pwm],
             }
-            tx_sock.sendto(json.dumps(telemetry).encode('utf-8'), (args.jetson_ip, args.odom_port))
+            uart.write(encode_packet(telemetry))
 
             if (now - last_print) >= 0.5:
                 if sp is not None:
@@ -767,7 +765,7 @@ def main() -> None:
     finally:
         stop.set()
         write_pwms([NEUTRAL_PWM] * len(PINS))
-        tx_sock.close()
+        uart.close()
         if pi is not None:
             pi.stop()
         for t in threads:

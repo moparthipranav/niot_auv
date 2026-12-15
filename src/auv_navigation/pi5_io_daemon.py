@@ -2,16 +2,17 @@
 """Raspberry Pi 5 hardware I/O daemon (pure Python, no ROS 2 required).
 
 Reads INS (/dev/ttyUSB1), DVL (/dev/ttyUSB0), and Bar30 (I2C) and streams
-JSON packets over UDP to the Main Compute. Receives 7-channel PWM commands
-over UDP and drives pigpio pins with a 0.5 s watchdog failsafe (1500 us).
+line-delimited JSON packets to the Main Compute over UART. Receives 7-channel
+PWM commands over UART and drives pigpio pins with a 0.5 s watchdog failsafe
+(1500 us).
 """
 import argparse
-import json
 import math
 import signal
-import socket
 import threading
 import time
+
+from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 
 INS_PORT = '/dev/ttyUSB1'
 DVL_PORT = '/dev/ttyUSB0'
@@ -176,7 +177,7 @@ def bar30_reader(cache: SensorCache, stop: threading.Event, interval: float) -> 
 
 
 def pwm_receiver_loop(
-    listen_port: int,
+    uart,
     watchdog_sec: float,
     arm_wait_s: float,
     dry_run: bool,
@@ -204,28 +205,27 @@ def pwm_receiver_loop(
             pi.stop()
         return
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(('0.0.0.0', listen_port))
-    sock.settimeout(0.1)
     last_cmd_mono = 0.0
     in_failsafe = True
 
-    print(f'[PWM] Listening on UDP 0.0.0.0:{listen_port}')
+    print('[PWM] Listening for Jetson commands over UART')
     try:
         while not stop.is_set():
             try:
-                data, _ = sock.recvfrom(1024)
-                payload = json.loads(data.decode('utf-8'))
-                pwms = payload.get('pwms', payload) if isinstance(payload, dict) else payload
+                raw = uart.read_until(b'\n', MAX_PACKET_BYTES + 1)
+                payload = decode_packet(raw)
+                pwms = payload.get('pwms') if payload is not None else None
                 if isinstance(pwms, list) and len(pwms) == len(PINS):
                     clean = [int(clamp(round(float(p)), PWM_MIN, PWM_MAX)) for p in pwms]
                     write_pwms(clean)
                     last_cmd_mono = time.monotonic()
                     in_failsafe = False
-            except socket.timeout:
-                pass
             except (ValueError, KeyError, TypeError):
                 continue
+            except OSError as exc:
+                print(f'[PWM] UART read failed: {exc}', flush=True)
+                stop.set()
+                break
 
             if not in_failsafe and (time.monotonic() - last_cmd_mono) > watchdog_sec:
                 write_pwms([NEUTRAL_PWM] * len(PINS))
@@ -233,22 +233,23 @@ def pwm_receiver_loop(
                 print('[PWM] Watchdog timeout -> 1500 us neutral')
     finally:
         write_pwms([NEUTRAL_PWM] * len(PINS))
-        sock.close()
         if pi is not None:
             pi.stop()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Pi 5 AUV Sensor & PWM UDP Daemon')
-    parser.add_argument('--main-ip', default='192.168.10.1', help='Main compute IP address')
-    parser.add_argument('--sensor-port', type=int, default=5005, help='UDP port for outgoing sensors')
-    parser.add_argument('--pwm-port', type=int, default=5006, help='UDP port for incoming PWMs')
-    parser.add_argument('--rate-hz', type=float, default=30.0, help='Sensor UDP stream rate')
+    parser = argparse.ArgumentParser(description='Pi 5 AUV Sensor & PWM UART Daemon')
+    parser.add_argument('--serial-port', default='/dev/serial0', help='UART connected to the Jetson')
+    parser.add_argument('--serial-baud', type=int, default=460800, help='UART baud rate')
+    parser.add_argument('--rate-hz', type=float, default=30.0, help='Sensor UART stream rate')
     parser.add_argument('--watchdog-sec', type=float, default=0.5, help='PWM watchdog timeout')
     parser.add_argument('--arm-wait-s', type=float, default=8.0, help='ESC arming neutral wait')
     parser.add_argument('--dry-run', action='store_true', help='Disable pigpio hardware output')
     args = parser.parse_args()
 
+    import serial
+
+    uart = serial.Serial(args.serial_port, args.serial_baud, timeout=0.1, write_timeout=0.5)
     cache = SensorCache()
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda s, f: stop.set())
@@ -260,28 +261,26 @@ def main() -> None:
         threading.Thread(target=bar30_reader, args=(cache, stop, BAR30_PERIOD_S), daemon=True),
         threading.Thread(
             target=pwm_receiver_loop,
-            args=(args.pwm_port, args.watchdog_sec, args.arm_wait_s, args.dry_run, stop),
+            args=(uart, args.watchdog_sec, args.arm_wait_s, args.dry_run, stop),
             daemon=True,
         ),
     ]
     for t in threads:
         t.start()
 
-    tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     period = 1.0 / max(args.rate_hz, 1.0)
-    print(f'[UDP] Streaming sensors to {args.main_ip}:{args.sensor_port} at {args.rate_hz} Hz')
+    print(f'[UART] Streaming sensors to Jetson at {args.rate_hz} Hz')
 
     try:
         while not stop.is_set():
             t0 = time.monotonic()
-            packet = json.dumps(cache.snapshot()).encode('utf-8')
-            tx_sock.sendto(packet, (args.main_ip, args.sensor_port))
+            uart.write(encode_packet(cache.snapshot()))
             sleep_s = period - (time.monotonic() - t0)
             if sleep_s > 0 and stop.wait(sleep_s):
                 break
     finally:
         stop.set()
-        tx_sock.close()
+        uart.close()
         for t in threads:
             t.join(timeout=1.0)
 

@@ -25,7 +25,8 @@ def generate_launch_description():
         default_value="false",
         description="Skip TransitToPose and start directly with Acquire/Servo/Payload",
     )
-    pi_ip = DeclareLaunchArgument("pi_ip", default_value="192.168.10.2")
+    serial_port = DeclareLaunchArgument("serial_port", default_value="/dev/ttyTHS1")
+    serial_baud = DeclareLaunchArgument("serial_baud", default_value="460800")
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
     use_remote_yolo = DeclareLaunchArgument("use_remote_yolo", default_value="true")
     inference_host = DeclareLaunchArgument("inference_host", default_value="127.0.0.1")
@@ -42,7 +43,8 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(pkg_share, "launch", "auv_base.launch.py")),
         launch_arguments={
             "mission_config": LaunchConfiguration("mission_config"),
-            "pi_ip": LaunchConfiguration("pi_ip"),
+            "serial_port": LaunchConfiguration("serial_port"),
+            "serial_baud": LaunchConfiguration("serial_baud"),
             "yolo_model_path": LaunchConfiguration("yolo_model_path"),
             "use_remote_yolo": LaunchConfiguration("use_remote_yolo"),
             "inference_host": LaunchConfiguration("inference_host"),
@@ -77,7 +79,8 @@ def generate_launch_description():
             mission_config,
             objective_id,
             skip_transit,
-            pi_ip,
+            serial_port,
+            serial_baud,
             yolo_model_path,
             use_remote_yolo,
             inference_host,

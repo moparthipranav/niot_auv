@@ -10,9 +10,8 @@ from launch_ros.actions import Node
 
 # name: default. Everything except mission_config is passed straight to auv_base.launch.py.
 ARGUMENTS = {
-    "pi_ip": "192.168.10.2",
-    "odom_udp_port": "5005",
-    "pi_cmd_port": "5006",
+    "serial_port": "/dev/ttyTHS1",
+    "serial_baud": "460800",
     "front_camera": "/dev/auv_front_camera",
     "down_camera": "/dev/auv_down_camera",
     # YOLO runs on the second Jetson; set inference_host to its address

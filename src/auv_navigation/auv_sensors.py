@@ -1,9 +1,7 @@
-"""ROS 2 UDP bridge receiving INS, DVL, and Bar30 from Raspberry Pi 5
+"""ROS 2 UART bridge receiving INS, DVL, and Bar30 from Raspberry Pi 5
 and forwarding /thrusters/pwm commands back to Pi 5.
 """
-import json
 import math
-import socket
 import threading
 from typing import Optional, Tuple
 
@@ -12,6 +10,7 @@ from geometry_msgs.msg import Quaternion, TwistWithCovarianceStamped
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool, Float64, Int32MultiArray
+from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 
 
 def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
@@ -31,23 +30,19 @@ def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
 
 
 class AuvSensorsBridge(Node):
-    """Receive Pi 5 UDP sensor packets and publish ROS 2 sensor topics."""
+    """Receive Pi 5 UART sensor packets and publish ROS 2 sensor topics."""
 
     def __init__(self) -> None:
         super().__init__("auv_sensors_bridge")
 
-        self.declare_parameter("listen_ip", "0.0.0.0")
-        self.declare_parameter("sensor_udp_port", 5005)
-        self.declare_parameter("pi5_ip", "192.168.10.2")
-        self.declare_parameter("pi5_pwm_port", 5006)
+        self.declare_parameter("serial_port", "/dev/ttyTHS1")
+        self.declare_parameter("serial_baud", 460800)
         self.declare_parameter("max_sensor_age_ms", 500.0)
         self.declare_parameter("negate_ins_yaw", False)
         self.declare_parameter("forward_thruster_pwm", True)
 
-        self._listen_ip = str(self.get_parameter("listen_ip").value)
-        self._sensor_port = int(self.get_parameter("sensor_udp_port").value)
-        self._pi5_ip = str(self.get_parameter("pi5_ip").value)
-        self._pi5_pwm_port = int(self.get_parameter("pi5_pwm_port").value)
+        self._serial_port = str(self.get_parameter("serial_port").value)
+        self._serial_baud = int(self.get_parameter("serial_baud").value)
         self._max_age_ms = float(self.get_parameter("max_sensor_age_ms").value)
         self._negate_yaw = bool(self.get_parameter("negate_ins_yaw").value)
         self._forward_pwm = bool(self.get_parameter("forward_thruster_pwm").value)
@@ -58,21 +53,20 @@ class AuvSensorsBridge(Node):
         self._dvl_alt_pub = self.create_publisher(Float64, "/dvl/altitude", 10)
         self._depth_pub = self.create_publisher(Float64, "/bar30/depth", 10)
 
-        self._pwm_tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        import serial
+
+        self._serial = serial.Serial(
+            self._serial_port, self._serial_baud, timeout=0.1, write_timeout=0.5
+        )
+        self._serial_write_lock = threading.Lock()
         if self._forward_pwm:
             self.create_subscription(Int32MultiArray, "/thrusters/pwm", self._pwm_cb, 10)
 
         self._stop = threading.Event()
-        self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._rx_sock.bind((self._listen_ip, self._sensor_port))
-        self._rx_sock.settimeout(0.2)
-
-        self._rx_thread = threading.Thread(target=self._udp_rx_loop, daemon=True)
+        self._rx_thread = threading.Thread(target=self._serial_rx_loop, daemon=True)
         self._rx_thread.start()
         self.get_logger().info(
-            f"Listening for Pi 5 sensors on {self._listen_ip}:{self._sensor_port}; "
-            f"forwarding PWMs to {self._pi5_ip}:{self._pi5_pwm_port}"
+            f"Pi 5 UART bridge active: {self._serial_port} at {self._serial_baud} baud"
         )
 
     def _is_fresh(self, ages: dict, key: str) -> bool:
@@ -82,24 +76,21 @@ class AuvSensorsBridge(Node):
     def _pwm_cb(self, msg: Int32MultiArray) -> None:
         if not msg.data:
             return
-        payload = json.dumps({"pwms": [int(v) for v in msg.data]}).encode("utf-8")
         try:
-            self._pwm_tx_sock.sendto(payload, (self._pi5_ip, self._pi5_pwm_port))
-        except OSError as exc:
-            self.get_logger().warn(f"Failed to send PWM UDP packet: {exc}")
+            with self._serial_write_lock:
+                self._serial.write(encode_packet({"pwms": [int(v) for v in msg.data]}))
+        except (OSError, ValueError) as exc:
+            self.get_logger().warn(f"Failed to send PWM UART packet: {exc}")
 
-    def _udp_rx_loop(self) -> None:
+    def _serial_rx_loop(self) -> None:
         while not self._stop.is_set() and rclpy.ok():
             try:
-                raw, _ = self._rx_sock.recvfrom(4096)
-            except socket.timeout:
-                continue
+                raw = self._serial.read_until(b"\n", MAX_PACKET_BYTES + 1)
             except OSError:
                 break
 
-            try:
-                pkt = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            pkt = decode_packet(raw)
+            if pkt is None:
                 continue
 
             now_stamp = self.get_clock().now().to_msg()
@@ -171,11 +162,7 @@ class AuvSensorsBridge(Node):
     def shutdown(self) -> None:
         self._stop.set()
         try:
-            self._rx_sock.close()
-        except OSError:
-            pass
-        try:
-            self._pwm_tx_sock.close()
+            self._serial.close()
         except OSError:
             pass
         self._rx_thread.join(timeout=1.0)

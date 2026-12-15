@@ -1,13 +1,17 @@
-"""DVL-loss tests: run the real Pi daemon (dry-run) with simulated sensors, over UDP."""
+"""DVL-loss tests: run the real Pi daemon (dry-run) with simulated sensors, over UART."""
 import json
-import socket
+import os
+import pty
+import select
 import subprocess
 import sys
 import time
+import tty
 from pathlib import Path
 
 import pytest
 import rclpy
+from auv_interfaces.msg import MotionSetpoint
 from std_msgs.msg import Bool, Float32
 
 DAEMON_DIR = Path(__file__).resolve().parents[1]
@@ -41,27 +45,38 @@ daemon.main()
 """
 
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def encode_packet(payload):
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def read_packet(fd, timeout=1.0):
+    buffer = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if ready:
+            buffer.extend(os.read(fd, 4096))
+            if b"\n" in buffer:
+                line, _, _ = buffer.partition(b"\n")
+                return json.loads(line.decode("utf-8"))
+    raise TimeoutError("Jetson bridge did not send a UART packet")
 
 
 class Pi:
     def __init__(self, tmp_path, dvl, extra_args):
         self.dvl_file = tmp_path / "dvl"
         self.set_dvl(dvl)
-        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.rx.bind(("127.0.0.1", 0))
-        self.rx.settimeout(5.0)
-        self.cmd_port = free_port()
+        self.master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        serial_port = os.ttyname(slave_fd)
         self.process = subprocess.Popen(
             [sys.executable, "-c", RUNNER, str(DAEMON_DIR), str(self.dvl_file),
-             "--dry-run", "--arm-wait-s", "0", "--jetson-ip", "127.0.0.1",
-             "--odom-port", str(self.rx.getsockname()[1]), "--cmd-port", str(self.cmd_port),
+             "--dry-run", "--arm-wait-s", "0", "--serial-port", serial_port,
              *extra_args],
             stdout=subprocess.DEVNULL,
         )
+        os.close(slave_fd)
+        self.rx_buffer = bytearray()
 
     def set_dvl(self, mode):
         replacement = self.dvl_file.with_suffix(".new")
@@ -73,16 +88,25 @@ class Pi:
         setpoint = {"type": "setpoint", "valid": True, "mode": "TRANSIT_POSE", "vx_des": 0.4,
                     "vy_des": 0.2, "z_des": 1.0, "yaw_des": 0.0, "yaw_rate_des": 0.0}
         deadline = time.monotonic() + seconds
+        telemetry = None
         while time.monotonic() < deadline:
             for command in ({"type": "enable", "enabled": True}, setpoint):
-                self.rx.sendto(json.dumps(command).encode(), ("127.0.0.1", self.cmd_port))
-            telemetry = json.loads(self.rx.recv(4096))
+                os.write(self.master_fd, encode_packet(command))
+            ready, _, _ = select.select([self.master_fd], [], [], 0.1)
+            if ready:
+                self.rx_buffer.extend(os.read(self.master_fd, 8192))
+                while b"\n" in self.rx_buffer:
+                    line, _, remainder = self.rx_buffer.partition(b"\n")
+                    self.rx_buffer = bytearray(remainder)
+                    telemetry = json.loads(line.decode("utf-8"))
+        if telemetry is None:
+            raise TimeoutError("Pi daemon did not send UART telemetry")
         return telemetry
 
     def close(self):
         self.process.terminate()
         self.process.wait(timeout=5.0)
-        self.rx.close()
+        os.close(self.master_fd)
 
 
 @pytest.fixture
@@ -146,62 +170,100 @@ def test_bench_flag_disables_check(start_pi):
 def test_bridge_publishes_dvl_lock():
     from jetson_pi_bridge import JetsonPiBridge
 
-    port = free_port()
-    rclpy.init(args=["--ros-args", "-p", f"odom_udp_port:={port}", "-p", "pi_ip:=127.0.0.1"],
+    master_fd, slave_fd = pty.openpty()
+    tty.setraw(slave_fd)
+    serial_port = os.ttyname(slave_fd)
+    rclpy.init(args=["--ros-args", "-p", f"serial_port:={serial_port}"],
                domain_id=88)
     bridge = JetsonPiBridge()
+    os.close(slave_fd)
     listener = rclpy.create_node("dvl_listener")
     received = []
     listener.create_subscription(
         Bool, "/navigation/dvl_locked", lambda msg: received.append(msg.data), 10
     )
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            for packet, expected in (({"dvl_locked": True}, True), ({"dvl_locked": False}, False)):
-                received.clear()
-                deadline = time.monotonic() + 5.0
-                while not received or received[-1] is not expected:
-                    assert time.monotonic() < deadline
-                    sock.sendto(json.dumps(packet).encode(), ("127.0.0.1", port))
-                    rclpy.spin_once(listener, timeout_sec=0.05)
-            # A Pi running the old daemon must not be reported as a DVL failure
-            time.sleep(0.2)
-            while received:
-                received.clear()
-                rclpy.spin_once(listener, timeout_sec=0.2)
-            sock.sendto(json.dumps({"odom": None}).encode(), ("127.0.0.1", port))
-            rclpy.spin_once(listener, timeout_sec=0.5)
-            assert received == []
+        for packet, expected in (({"dvl_locked": True}, True), ({"dvl_locked": False}, False)):
+            received.clear()
+            deadline = time.monotonic() + 5.0
+            while not received or received[-1] is not expected:
+                assert time.monotonic() < deadline
+                os.write(master_fd, encode_packet(packet))
+                rclpy.spin_once(listener, timeout_sec=0.05)
+        # A Pi running the old daemon must not be reported as a DVL failure
+        time.sleep(0.2)
+        while received:
+            received.clear()
+            rclpy.spin_once(listener, timeout_sec=0.2)
+        os.write(master_fd, encode_packet({"odom": None}))
+        rclpy.spin_once(listener, timeout_sec=0.5)
+        assert received == []
     finally:
         bridge.shutdown()
         bridge.destroy_node()
         listener.destroy_node()
         rclpy.shutdown()
+        os.close(master_fd)
 
 
 def test_bridge_publishes_altitude_only_when_measured():
     from jetson_pi_bridge import JetsonPiBridge
 
-    port = free_port()
-    rclpy.init(args=["--ros-args", "-p", f"odom_udp_port:={port}", "-p", "pi_ip:=127.0.0.1"],
+    master_fd, slave_fd = pty.openpty()
+    tty.setraw(slave_fd)
+    serial_port = os.ttyname(slave_fd)
+    rclpy.init(args=["--ros-args", "-p", f"serial_port:={serial_port}"],
                domain_id=88)
     bridge = JetsonPiBridge()
+    os.close(slave_fd)
     listener = rclpy.create_node("altitude_listener")
     received = []
     listener.create_subscription(
         Float32, "/navigation/altitude", lambda msg: received.append(msg.data), 10
     )
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            deadline = time.monotonic() + 5.0
-            while not received:
-                assert time.monotonic() < deadline
-                for altitude in (None, 1.25):
-                    sock.sendto(json.dumps({"altitude": altitude}).encode(), ("127.0.0.1", port))
-                rclpy.spin_once(listener, timeout_sec=0.05)
-            assert set(received) == {1.25}
+        deadline = time.monotonic() + 5.0
+        while not received:
+            assert time.monotonic() < deadline
+            for altitude in (None, 1.25):
+                os.write(master_fd, encode_packet({"altitude": altitude}))
+            rclpy.spin_once(listener, timeout_sec=0.05)
+        assert set(received) == {1.25}
     finally:
         bridge.shutdown()
         bridge.destroy_node()
         listener.destroy_node()
         rclpy.shutdown()
+        os.close(master_fd)
+
+
+def test_bridge_sends_setpoints_over_uart():
+    from jetson_pi_bridge import JetsonPiBridge
+
+    master_fd, slave_fd = pty.openpty()
+    tty.setraw(slave_fd)
+    serial_port = os.ttyname(slave_fd)
+    rclpy.init(args=["--ros-args", "-p", f"serial_port:={serial_port}"],
+               domain_id=88)
+    bridge = JetsonPiBridge()
+    os.close(slave_fd)
+    try:
+        setpoint = MotionSetpoint()
+        setpoint.valid = True
+        setpoint.mode = "TRANSIT_POSE"
+        setpoint.vx_des = 0.4
+        setpoint.vy_des = -0.2
+        bridge._setpoint_cb(setpoint)
+
+        packet = read_packet(master_fd)
+
+        assert packet["type"] == "setpoint"
+        assert packet["valid"] is True
+        assert packet["mode"] == "TRANSIT_POSE"
+        assert packet["vx_des"] == pytest.approx(0.4)
+        assert packet["vy_des"] == pytest.approx(-0.2)
+    finally:
+        bridge.shutdown()
+        bridge.destroy_node()
+        rclpy.shutdown()
+        os.close(master_fd)
