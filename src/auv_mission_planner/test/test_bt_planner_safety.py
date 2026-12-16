@@ -1,4 +1,5 @@
 """Regression tests for the behaviour-tree planner, with guidance stubbed out."""
+import json
 import threading
 import time
 
@@ -101,7 +102,7 @@ def start(tmp_path):
     """Return a function that starts the planner with the given settings."""
     cleanup = []
 
-    def _start(objective_id="", mission=None, objectives=None, **world_settings):
+    def _start(objective_id="", mission=None, objectives=None, wait_for_start=False, **world_settings):
         config = {
             "mission": {
                 "total_timeout_sec": 100.0,
@@ -123,12 +124,12 @@ def start(tmp_path):
         config["objectives"] = objectives or config["objectives"]
         path = tmp_path / "mission.yaml"
         path.write_text(yaml.safe_dump({"bt_mission_planner": {"ros__parameters": config}}))
-        rclpy.init(
-            args=["--ros-args", "-p", f"mission_config_path:={path}",
-                  "-p", f"objective_id:={objective_id}"] if objective_id else
-                 ["--ros-args", "-p", f"mission_config_path:={path}"],
-            domain_id=87,
-        )
+        args = ["--ros-args", "-p", f"mission_config_path:={path}"]
+        if objective_id:
+            args += ["-p", f"objective_id:={objective_id}"]
+        if wait_for_start:
+            args += ["-p", "wait_for_start:=true"]
+        rclpy.init(args=args, domain_id=87)
         world = World()
         for name, value in world_settings.items():
             setattr(world, name, value)
@@ -139,7 +140,8 @@ def start(tmp_path):
         thread = threading.Thread(target=executor.spin, daemon=True)
         thread.start()
         cleanup.append((executor, thread, world, planner))
-        wait_for(lambda: world.goals)
+        if not wait_for_start:
+            wait_for(lambda: world.goals)
         return world, planner
 
     yield _start
@@ -394,3 +396,80 @@ def test_implausible_octagon_sightings_are_rejected(start):
     see_octagon(planner, 3.0, 1.0, count=3)  # plausible, but too few
     assert len(planner._octagon_sightings) <= 3
     assert planner._bb["octagon_seen_at"] is None
+
+
+def send_command(world, text):
+    if not hasattr(world, "command_pub"):
+        world.command_pub = world.node.create_publisher(String, "/mission/command", 10)
+        wait_for(lambda: world.command_pub.get_subscription_count() > 0)
+    publisher = world.command_pub
+    for _ in range(5):
+        publisher.publish(String(data=text))
+        time.sleep(0.05)
+
+
+def test_waits_for_start_command_before_enabling(start):
+    world, planner = start(wait_for_start=True)
+    wait_for(lambda: planner._bb["active_stage"] == "WAIT_START_COMMAND")
+    time.sleep(0.5)
+    assert world.goals == []
+    assert True not in world.enables
+    send_command(world, "start")
+    wait_for(lambda: world.goals)
+    assert world.modes() == ["FOLLOW_PATH"]
+    assert planner._bb["mission_active"] is True
+
+
+def test_operator_abort_surfaces_and_records_the_objective(start):
+    world, planner = start()
+    wait_for(lambda: planner._bb["objective_results"]["task"] == "RUNNING")
+    send_command(world, "abort")
+    wait_for(lambda: planner._bb["active_stage"] == "SAFETY_SURFACE_COMPLETE")
+    assert planner._bb["abort_reason"] == "OPERATOR_ABORT"
+    assert "SURFACE_OCTAGON" in world.modes()
+    assert planner._bb["objective_results"]["task"] == "ABORTED"
+    assert world.enables[-1] is False
+
+
+def test_abort_before_start_never_enables(start):
+    world, planner = start(wait_for_start=True)
+    wait_for(lambda: planner._bb["active_stage"] == "WAIT_START_COMMAND")
+    send_command(world, "abort")
+    wait_for(lambda: planner._bb["active_stage"] == "ABORTED_BEFORE_START")
+    send_command(world, "start")
+    time.sleep(0.5)
+    assert world.goals == []
+    assert True not in world.enables
+
+
+def test_status_reports_objective_results(start):
+    world, planner = start(finish_modes={"FOLLOW_PATH", "TRANSIT_POSE"})
+    statuses = []
+    world.node.create_subscription(String, "/mission/status", lambda m: statuses.append(json.loads(m.data)), 10)
+    wait_for(lambda: planner._bb["active_stage"] == "MISSION_COMPLETE")
+    wait_for(lambda: statuses and statuses[-1]["active_stage"] == "MISSION_COMPLETE")
+    assert statuses[-1]["objectives"] == [{"id": "task", "type": "PATH", "result": "SUCCESS"}]
+    assert statuses[-1]["mission_started"] is True
+
+
+def test_timed_out_objective_is_reported(start):
+    objectives = [{"id": "slow", "type": "PATH", "timeout_sec": 0.5,
+                   "waypoint": {"x": 2.0, "y": 0.0, "z": 1.0, "yaw_deg": 0.0}}]
+    world, planner = start(objectives=objectives)
+    wait_for(lambda: planner._bb["objective_results"]["slow"] == "TIMED_OUT")
+
+
+def test_final_stage_is_kept_after_a_failed_surface(start):
+    world, planner = start(objective_id="task", finish_modes={"FOLLOW_PATH"}, fail_surface=True)
+    wait_for(lambda: planner._bb["active_stage"] == "SAFETY_SURFACE_COMPLETE")
+    time.sleep(0.5)
+    assert planner._bb["active_stage"] == "SAFETY_SURFACE_COMPLETE"
+    assert world.enables[-1] is False
+
+
+@pytest.mark.parametrize("obj_type", ["PATH", "BIN_DROP", "GATE", "BUOY", "TORPEDO"])
+def test_every_objective_type_reports_its_result(start, obj_type):
+    task = {"id": "task", "type": obj_type, "target_class": "thing", "timeout_sec": 0.6,
+            "waypoint": {"x": 2.0, "y": 0.0, "z": 1.0, "yaw_deg": 0.0}}
+    world, planner = start(objectives=[task])
+    wait_for(lambda: planner._bb["objective_results"]["task"] == "TIMED_OUT")

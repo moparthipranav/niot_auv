@@ -46,10 +46,35 @@ class WaitStartupLeaf(py_trees.behaviour.Behaviour):
 
     def update(self) -> Status:
         if not self._bb.get("mission_active", False):
-            if not self._bb.get("abort_reason"):
+            # Once a mission has run, keep its final stage (e.g. SAFETY_SURFACE_COMPLETE)
+            if not self._bb.get("abort_reason") and self._bb.get("mission_start_mono") is None:
                 self._bb["active_stage"] = "WAIT_SYSTEM_HEALTH"
             return Status.RUNNING
         return Status.FAILURE
+
+
+class RecordResultDecorator(py_trees.decorators.Decorator):
+    """Write an objective's outcome to the blackboard for /mission/status and the results page."""
+
+    def __init__(self, child, bb: dict, obj_id: str, timeout_sec: float) -> None:
+        super().__init__(name=f"{obj_id}_RecordResult", child=child)
+        self._bb = bb
+        self._obj_id = obj_id
+        self._timeout_sec = timeout_sec
+        self._start_mono = time.monotonic()
+
+    def initialise(self) -> None:
+        self._start_mono = time.monotonic()
+        self._bb["objective_results"][self._obj_id] = "RUNNING"
+
+    def update(self) -> Status:
+        status = self.decorated.status
+        if status == Status.SUCCESS:
+            self._bb["objective_results"][self._obj_id] = "SUCCESS"
+        elif status == Status.FAILURE:
+            timed_out = (time.monotonic() - self._start_mono) >= self._timeout_sec - 0.05
+            self._bb["objective_results"][self._obj_id] = "TIMED_OUT" if timed_out else "FAILED"
+        return status
 
 
 class EnableControlLeaf(py_trees.behaviour.Behaviour):
@@ -68,6 +93,10 @@ class EnableControlLeaf(py_trees.behaviour.Behaviour):
             return Status.RUNNING
         if self._bb.get("control_status_text", "") == "Arming":
             self._bb["active_stage"] = "WAIT_ARMING"
+            return Status.RUNNING
+        if self._bb.get("wait_for_start", False) and not self._bb.get("start_requested", False):
+            # Healthy and armed, but the operator has not pressed Start: thrusters stay neutral
+            self._bb["active_stage"] = "WAIT_START_COMMAND"
             return Status.RUNNING
 
         msg = Bool()
@@ -114,6 +143,8 @@ class BTPyTreesPlannerNode(Node):
         self.declare_parameter("mission_config_path", "")
         self.declare_parameter("objective_id", "")
         self.declare_parameter("skip_transit", False)
+        # true: hold the thrusters at neutral until "start" arrives on /mission/command
+        self.declare_parameter("wait_for_start", False)
         cfg_path = self.get_parameter("mission_config_path").get_parameter_value().string_value
         objective_id = self.get_parameter("objective_id").get_parameter_value().string_value.strip()
         self._single_task = bool(objective_id)
@@ -172,12 +203,17 @@ class BTPyTreesPlannerNode(Node):
             "mission_config": mission_cfg,
             "current_objective": objectives[0] if objectives else {},
             "active_stage": "INIT",
+            "wait_for_start": bool(self.get_parameter("wait_for_start").value),
+            "start_requested": False,
+            "objective_results": {o.get("id", "obj"): "PENDING" for o in objectives},
         }
+        self._objective_types = {o.get("id", "obj"): o.get("type", "") for o in objectives}
 
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10)
         self.create_subscription(TargetDetectionArray, "/vision/targets", self._vision_cb, 10)
         self.create_subscription(ControlStatus, "/control/status", self._ctrl_cb, 10)
         self.create_subscription(Bool, "/navigation/dvl_locked", self._dvl_cb, 10)
+        self.create_subscription(String, "/mission/command", self._command_cb, 10)
         self._enable_pub = self.create_publisher(Bool, "/control/enable", 10)
         self._payload_enable_pub = self.create_publisher(Bool, "/payload/enable", 10)
         self._camera_pub = self.create_publisher(String, "/vision/active_camera", 10)
@@ -289,6 +325,31 @@ class BTPyTreesPlannerNode(Node):
             and float(arena.get("min_y_m", -1e6)) <= y <= float(arena.get("max_y_m", 1e6))
         )
 
+    def _command_cb(self, msg: String) -> None:
+        """Operator commands from the mission control UI: "start" or "abort"."""
+        command = msg.data.strip().lower()
+        if command == "start":
+            if not self._bb["start_requested"]:
+                self.get_logger().info("Start command received")
+            self._bb["start_requested"] = True
+        elif command == "abort":
+            self._abort("OPERATOR_ABORT")
+            if self._bb.get("mission_start_mono") is None:  # never started: nothing to surface
+                self._bb["active_stage"] = "ABORTED_BEFORE_START"
+        else:
+            self.get_logger().warn(f"Unknown mission command '{msg.data}'")
+
+    def _abort(self, reason: str) -> None:
+        """Abort for good; the tree's emergency branch surfaces if the mission was running."""
+        if self._bb["abort_reason"]:
+            return
+        self._bb["abort_reason"] = reason
+        self.get_logger().error(f"Mission aborted: {reason}")
+        results = self._bb["objective_results"]
+        for obj_id, result in results.items():
+            if result == "RUNNING":
+                results[obj_id] = "ABORTED"
+
     def _ctrl_cb(self, msg: ControlStatus) -> None:
         self._bb["control_status_received"] = True
         self._bb["control_enabled"] = bool(getattr(msg, "enabled", True))
@@ -344,8 +405,7 @@ class BTPyTreesPlannerNode(Node):
             reason = "OUTSIDE_ARENA"
 
         if reason:
-            bb["abort_reason"] = reason
-            self.get_logger().error(f"Mission aborted: {reason}")
+            self._abort(reason)
             return False
         return True
 
@@ -379,6 +439,12 @@ class BTPyTreesPlannerNode(Node):
                     f"{time_left:.0f}s left and {reserve:.0f}s needed for the octagon: "
                     f"leaving objectives from '{obj_id}' onwards"
                 )
+        if bb["octagon_now"]:
+            results = bb["objective_results"]
+            if results.get(obj_id) == "PENDING":
+                results[obj_id] = "SKIPPED_FOR_TIME"
+            elif results.get(obj_id) == "RUNNING":
+                results[obj_id] = "STOPPED_FOR_TIME"
         return bb["octagon_now"]
 
     def _with_octagon_reserve(self, obj: dict) -> py_trees.behaviour.Behaviour:
@@ -513,7 +579,7 @@ class BTPyTreesPlannerNode(Node):
             )
             return py_trees.decorators.FailureIsSuccess(
                 name=f"{obj_id}_SkipOnFail",
-                child=timeout_node,
+                child=RecordResultDecorator(timeout_node, self._bb, obj_id, timeout_sec),
             )
 
         acquire_selector = py_trees.composites.Selector(name=f"{obj_id}_Acquire", memory=True)
@@ -572,7 +638,7 @@ class BTPyTreesPlannerNode(Node):
         )
         return py_trees.decorators.FailureIsSuccess(
             name=f"{obj_id}_SkipOnFail",
-            child=timeout_node,
+            child=RecordResultDecorator(timeout_node, self._bb, obj_id, timeout_sec),
         )
 
     def _add_octagon_exit(self, mission_seq: py_trees.composites.Sequence) -> None:
@@ -735,6 +801,15 @@ class BTPyTreesPlannerNode(Node):
             "abort_reason": self._bb["abort_reason"],
             "active_camera": self._active_camera(),
             "octagon_confirmed": self._bb["octagon_seen_at"] is not None,
+            "wait_for_start": self._bb["wait_for_start"],
+            "start_requested": self._bb["start_requested"],
+            "mission_started": self._bb.get("mission_start_mono") is not None,
+            "time_left_sec": round(max(0.0, self._total_timeout - (time.monotonic() - start)), 1)
+            if self._bb.get("mission_start_mono") is not None else self._total_timeout,
+            "objectives": [
+                {"id": obj_id, "type": self._objective_types.get(obj_id, ""), "result": result}
+                for obj_id, result in self._bb["objective_results"].items()
+            ],
         })
         self._status_pub.publish(msg)
 

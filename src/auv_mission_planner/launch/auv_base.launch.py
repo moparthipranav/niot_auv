@@ -97,11 +97,14 @@ def generate_launch_description():
         ],
     )
 
-    guidance_config = os.path.join(
-        get_package_share_directory("auv_guidance"),
-        "config",
-        "guidance_params.yaml",
+    guidance_config_arg = DeclareLaunchArgument(
+        "guidance_config",
+        default_value=os.path.join(
+            get_package_share_directory("auv_guidance"), "config", "guidance_params.yaml"
+        ),
+        description="Guidance parameter YAML (also gives the vision node the target sizes)",
     )
+    guidance_config = LaunchConfiguration("guidance_config")
 
     guidance = Node(
         package="auv_guidance",
@@ -168,6 +171,7 @@ def generate_launch_description():
     return LaunchDescription(
         [
             mission_config,
+            guidance_config_arg,
             serial_port,
             serial_baud,
             yolo_model_path,

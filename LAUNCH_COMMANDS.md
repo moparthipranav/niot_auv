@@ -12,6 +12,20 @@ different UART device names.
 
 ---
 
+## 0. Mission Control UI (recommended for pool runs)
+
+Configure, launch, start, watch and review runs from a browser on the laptop. On the
+mission Jetson:
+```bash
+sudo ./start-mission-ui.sh          # then open the printed http://<jetson-ip>:8080
+sudo ./start-mission-ui.sh --stop   # stops the UI and any nodes it launched
+```
+Start the YOLO server (section 1) and the Pi daemon (section 2) as usual, then use the
+Setup → Launch → Live → Results tabs. The mission keeps running and recording when the
+Wi-Fi drops underwater. Details: `src/auv_mission_control/README.md`.
+
+---
+
 ## 1. YOLO Inference Server (YOLO Jetson)
 
 ### Start TensorRT `.engine` Server
@@ -87,7 +101,7 @@ cd ~/niot_auv
 
 Inside the container (run once after code/launch changes):
 ```bash
-colcon build --symlink-install --packages-select auv_interfaces auv_actuation auv_navigation auv_guidance auv_vision auv_mission_planner
+colcon build --symlink-install --packages-select auv_interfaces auv_actuation auv_navigation auv_guidance auv_vision auv_mission_planner auv_mission_control
 source install/setup.bash
 ```
 

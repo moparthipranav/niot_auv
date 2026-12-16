@@ -36,10 +36,23 @@ def generate_launch_description():
         default_value=os.path.join(pkg_share, "mission_config.yaml"),
         description="Mission planner YAML configuration",
     )
+    guidance_config = DeclareLaunchArgument(
+        "guidance_config",
+        default_value=os.path.join(
+            get_package_share_directory("auv_guidance"), "config", "guidance_params.yaml"
+        ),
+        description="Guidance parameter YAML",
+    )
+    wait_for_start = DeclareLaunchArgument(
+        "wait_for_start",
+        default_value="false",
+        description="true: thrusters stay neutral until 'start' arrives on /mission/command",
+    )
     base = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(pkg_share, "launch", "auv_base.launch.py")),
         launch_arguments={
-            name: LaunchConfiguration(name) for name in ("mission_config", *ARGUMENTS)
+            name: LaunchConfiguration(name)
+            for name in ("mission_config", "guidance_config", *ARGUMENTS)
         }.items(),
     )
     planner = Node(
@@ -47,12 +60,17 @@ def generate_launch_description():
         executable="bt_mission_planner",
         name="bt_mission_planner",
         output="screen",
-        parameters=[{"mission_config_path": LaunchConfiguration("mission_config")}],
+        parameters=[{
+            "mission_config_path": LaunchConfiguration("mission_config"),
+            "wait_for_start": LaunchConfiguration("wait_for_start"),
+        }],
     )
 
     return LaunchDescription(
         [
             mission_config,
+            guidance_config,
+            wait_for_start,
             *(DeclareLaunchArgument(name, default_value=value) for name, value in ARGUMENTS.items()),
             base,
             planner,

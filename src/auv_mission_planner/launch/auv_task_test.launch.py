@@ -25,6 +25,18 @@ def generate_launch_description():
         default_value="false",
         description="Skip TransitToPose and start directly with Acquire/Servo/Payload",
     )
+    guidance_config = DeclareLaunchArgument(
+        "guidance_config",
+        default_value=os.path.join(
+            get_package_share_directory("auv_guidance"), "config", "guidance_params.yaml"
+        ),
+        description="Guidance parameter YAML",
+    )
+    wait_for_start = DeclareLaunchArgument(
+        "wait_for_start",
+        default_value="false",
+        description="true: thrusters stay neutral until 'start' arrives on /mission/command",
+    )
     serial_port = DeclareLaunchArgument("serial_port", default_value="/dev/ttyTHS1")
     serial_baud = DeclareLaunchArgument("serial_baud", default_value="460800")
     yolo_model_path = DeclareLaunchArgument("yolo_model_path", default_value="best.pt")
@@ -43,6 +55,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(pkg_share, "launch", "auv_base.launch.py")),
         launch_arguments={
             "mission_config": LaunchConfiguration("mission_config"),
+            "guidance_config": LaunchConfiguration("guidance_config"),
             "serial_port": LaunchConfiguration("serial_port"),
             "serial_baud": LaunchConfiguration("serial_baud"),
             "yolo_model_path": LaunchConfiguration("yolo_model_path"),
@@ -70,6 +83,7 @@ def generate_launch_description():
                 "mission_config_path": LaunchConfiguration("mission_config"),
                 "objective_id": LaunchConfiguration("objective_id"),
                 "skip_transit": LaunchConfiguration("skip_transit"),
+                "wait_for_start": LaunchConfiguration("wait_for_start"),
             }
         ],
     )
@@ -77,6 +91,8 @@ def generate_launch_description():
     return LaunchDescription(
         [
             mission_config,
+            guidance_config,
+            wait_for_start,
             objective_id,
             skip_transit,
             serial_port,

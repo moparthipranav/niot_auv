@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AUV Mission Control</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">AUV Mission Control</div>
+  <nav id="tabs">
+    <button data-tab="setup" class="active">1 · Setup</button>
+    <button data-tab="launch">2 · Launch</button>
+    <button data-tab="live">3 · Live</button>
+    <button data-tab="results">4 · Results</button>
+  </nav>
+  <div class="spacer"></div>
+  <span id="conn" class="pill">Connecting…</span>
+  <span id="runPill" class="pill">Idle</span>
+  <button id="abortTop" class="btn abort hidden" title="Abort the mission and surface under control">ABORT &amp; SURFACE</button>
+</header>
+
+<main>
+<!-- ================= SETUP ================= -->
+<section id="tab-setup" class="tab active">
+  <div class="panel row">
+    <strong>Profile</strong>
+    <select id="profileSelect" style="max-width:16rem"></select>
+    <button class="btn" id="profileLoad">Load</button>
+    <button class="btn primary" id="profileSave">Save</button>
+    <button class="btn" id="profileSaveAs">Save as…</button>
+    <button class="btn" id="profileDelete">Delete</button>
+    <span id="dirty" class="pill warn plain hidden">Unsaved changes</span>
+    <div class="spacer" style="flex:1"></div>
+    <button class="btn" id="resetDefaults" title="Discard edits and load the installed YAML files">Reset to installed files</button>
+  </div>
+
+  <div class="grid2">
+    <div>
+      <div class="panel">
+        <div class="subtabs" id="setupTabs">
+          <button data-sub="objectives" class="active">Objectives</button>
+          <button data-sub="mission">Mission &amp; arena</button>
+          <button data-sub="guidance">Guidance &amp; vision</button>
+          <button data-sub="other">Other mission sections</button>
+          <button data-sub="yaml">Raw YAML</button>
+        </div>
+        <div data-subpanel="objectives">
+          <p class="muted small">Objectives run from top to bottom. Switch one off to leave it out of this run; it stays in the profile.
+            Use <b>Place</b>, then click the map to set its waypoint.</p>
+          <div id="objectives"></div>
+          <div class="row">
+            <select id="newObjType" style="max-width:12rem">
+              <option>BUOY</option><option>GATE</option><option>BIN_DROP</option><option>TORPEDO</option><option>PATH</option>
+            </select>
+            <button class="btn" id="addObjective">+ Add objective</button>
+          </div>
+        </div>
+        <div data-subpanel="mission" class="hidden"><div id="missionForm"></div></div>
+        <div data-subpanel="guidance" class="hidden">
+          <p class="muted small">Goes to the guidance node and to the vision node (real target sizes, camera focal length).</p>
+          <div id="guidanceForm"></div>
+        </div>
+        <div data-subpanel="other" class="hidden">
+          <p class="muted small">Other top-level sections of mission_config.yaml.</p>
+          <div id="otherForm"></div>
+        </div>
+        <div data-subpanel="yaml" class="hidden">
+          <p class="muted small">For keys the forms do not show. Press Apply to use the text.</p>
+          <h3>mission_config.yaml</h3>
+          <textarea id="yamlMission" class="yaml" spellcheck="false"></textarea>
+          <h3>guidance_params.yaml</h3>
+          <textarea id="yamlGuidance" class="yaml" spellcheck="false"></textarea>
+          <div class="row" style="margin-top:.5rem">
+            <button class="btn primary" id="yamlApply">Apply YAML</button>
+            <button class="btn" id="yamlRefresh">Reload from the forms</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sticky">
+      <div class="panel">
+        <h2>Pool map</h2>
+        <div class="canvas-wrap"><canvas id="setupMap" class="map"></canvas><div class="tooltip hidden" id="setupMapTip"></div></div>
+        <p class="muted small" id="placingHint">Numbers are the objective order. ⬡ is the octagon. Arrows show the waypoint heading.</p>
+      </div>
+      <div class="panel">
+        <h2>Checks</h2>
+        <div id="validation" class="muted">Checking…</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= LAUNCH ================= -->
+<section id="tab-launch" class="tab">
+  <div class="grid2">
+    <div>
+      <div class="panel">
+        <h2>What to run</h2>
+        <div class="form-row"><label>Mode</label>
+          <div class="row">
+            <label class="row"><input type="radio" name="mode" value="full" checked> Full mission (all objectives, then the octagon)</label>
+            <label class="row"><input type="radio" name="mode" value="task"> One objective (surfaces where it ends)</label>
+          </div>
+        </div>
+        <div class="form-row" id="taskRow"><label>Objective</label><select id="taskObjective"></select></div>
+        <div class="form-row" id="skipRow"><label>Skip the transit</label><div class="row"><input type="checkbox" id="skipTransit"> <span class="muted small">start the search where the AUV is</span></div></div>
+        <div class="form-row"><label>Run notes</label><input type="text" id="runNotes" placeholder="e.g. pool test 3, new yaw gains"></div>
+      </div>
+      <div class="panel">
+        <h2>Connections &amp; hardware</h2>
+        <div id="launchForm"></div>
+        <div class="row" style="margin-top:.7rem">
+          <button class="btn" id="hwCheck">Check hardware</button>
+          <span class="muted small">Looks for the UART, the cameras and the YOLO server.</span>
+        </div>
+        <ul class="checks" id="hwChecks" style="margin-top:.5rem"></ul>
+      </div>
+      <div class="panel">
+        <h2>Cameras</h2>
+        <div class="row" style="margin-bottom:.5rem">
+          <button class="btn" data-cam="front">Front</button>
+          <button class="btn" data-cam="bottom">Bottom</button>
+          <button class="btn" data-cam="annotated">YOLO view</button>
+          <button class="btn" data-cam="">Hide</button>
+          <span class="muted small" id="camInfo"></span>
+        </div>
+        <div class="cam hidden" id="camBox"><img id="camImg" alt="camera"></div>
+      </div>
+    </div>
+
+    <div class="sticky">
+      <div class="panel">
+        <h2>Launch</h2>
+        <div class="row">
+          <button class="btn primary big" id="launchBtn">Launch nodes</button>
+          <button class="btn" id="stopBtn">Stop nodes</button>
+        </div>
+        <p class="muted small">Launching starts every node, but the thrusters stay at neutral until you press Start.</p>
+        <div id="launchMsg"></div>
+      </div>
+      <div class="panel">
+        <h2>Pre-flight</h2>
+        <ul class="checks" id="preflight"></ul>
+      </div>
+      <div class="panel">
+        <h2>Start</h2>
+        <div id="startIdle">
+          <div class="form-row"><label>Start after</label><div class="row"><input type="number" id="startDelay" value="30" min="0" max="600" step="5"> <span>seconds</span></div></div>
+          <p class="muted small">Time to put the AUV in the water and step back. The countdown runs on the Jetson, so it carries on if the Wi-Fi drops.</p>
+          <button class="btn go big" id="startBtn">Start mission</button>
+        </div>
+        <div id="startCounting" class="hidden">
+          <div class="muted" style="text-align:center">Thrusters start in</div>
+          <div class="countdown" id="countdown">--</div>
+          <div class="row" style="justify-content:center"><button class="btn big" id="cancelStart">Cancel start</button></div>
+        </div>
+        <div id="startDone" class="hidden"><div class="banner ok" id="startDoneText">Mission started</div></div>
+        <div class="row" style="margin-top:.8rem">
+          <button class="btn danger" id="abortBtn">Abort &amp; surface</button>
+          <span class="muted small">Ends the mission and runs the emergency surface.</span>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="row" style="justify-content:space-between"><h2 style="margin:0">Launch log</h2>
+          <label class="row small"><input type="checkbox" id="logProblems"> problems only</label></div>
+        <pre class="log" id="log"></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= LIVE ================= -->
+<section id="tab-live" class="tab">
+  <div id="liveBanner" class="banner info">Waiting for data…</div>
+  <div class="tiles" id="liveTiles"></div>
+  <div class="grid2">
+    <div>
+      <div class="panel">
+        <h2>Track</h2>
+        <div class="canvas-wrap"><canvas id="liveMap" class="map"></canvas></div>
+      </div>
+      <div class="panel">
+        <h2>Depth, last 3 minutes</h2>
+        <div class="canvas-wrap"><canvas id="liveDepth" class="plot"></canvas><div class="tooltip hidden"></div></div>
+      </div>
+    </div>
+    <div>
+      <div class="panel"><h2>Objectives</h2><table id="liveObjectives"></table></div>
+      <div class="panel"><h2>Thrusters</h2><div id="pwmBars"></div><div class="muted small" id="setpointText"></div></div>
+      <div class="panel"><h2>Detections</h2><table id="liveDetections"></table></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= RESULTS ================= -->
+<section id="tab-results" class="tab">
+  <div class="grid2" style="grid-template-columns:minmax(15rem,22rem) minmax(0,1fr)">
+    <div class="panel">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Runs</h2><button class="btn" id="runsRefresh">Refresh</button></div>
+      <ul class="runs" id="runs" style="margin-top:.6rem"></ul>
+    </div>
+    <div id="runDetail"><div class="panel muted">Choose a run. Runs are kept on the Jetson, so they are here after the AUV surfaces and the Wi-Fi is back.</div></div>
+  </div>
+</section>
+</main>
+
+<div id="modal" class="modal-back hidden"><div class="modal"><h2 id="modalTitle"></h2><div id="modalBody"></div>
+  <div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="modalCancel">Cancel</button><button class="btn primary" id="modalOk">OK</button></div></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
