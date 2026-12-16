@@ -83,6 +83,7 @@ def prepare_mission_config(mission_config: dict) -> dict:
     """The file the planner reads: switched-off objectives removed, UI-only keys dropped."""
     config = copy.deepcopy(mission_config)
     params = planner_section(config)
+    params.pop("pool_layout", None)  # only draws the pool on the UI's map
     if "objectives" in params:
         params["objectives"] = [
             {k: v for k, v in o.items() if k != "enabled"}
@@ -120,6 +121,9 @@ def match_types(value, template, path: str = "", problems: Optional[List[str]] =
             return int(value), problems
         problems.append(f"{path} must be a whole number")
     return value, problems
+
+
+START_CLEARANCE_M = 0.15  # the abort boundary should leave this much room around the start point
 
 
 def _number(value) -> Optional[float]:
@@ -170,6 +174,13 @@ def validate(mission_config: dict, guidance: dict, launch: dict) -> Dict[str, Li
             elif min_depth is not None and z < min_depth:
                 warnings.append(f"{label}: depth {z:g} m is shallower than arena.safe_min_depth_m ({min_depth:g} m)")
 
+    if have_bounds:
+        clearance = min(-bounds["min_x_m"], bounds["max_x_m"], -bounds["min_y_m"], bounds["max_y_m"])
+        if clearance < 0:
+            errors.append("arena: the start point (0, 0) is outside the abort boundary, the mission would abort at once")
+        elif clearance < START_CLEARANCE_M:
+            warnings.append(f"arena: the abort boundary is only {clearance:.2f} m from the start point (0, 0); "
+                            "a small drift there aborts the mission")
     cruise = _number(mission.get("default_cruise_depth"))
     if cruise is not None and max_depth is not None and cruise > max_depth:
         errors.append(f"mission.default_cruise_depth ({cruise:g} m) is deeper than arena.safe_max_depth_m")

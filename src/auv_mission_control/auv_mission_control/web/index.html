@@ -57,7 +57,7 @@
             <button class="btn" id="addObjective">+ Add objective</button>
           </div>
         </div>
-        <div data-subpanel="mission" class="hidden"><div id="missionForm"></div></div>
+        <div data-subpanel="mission" class="hidden"><div id="poolLayout"></div><div id="missionForm"></div></div>
         <div data-subpanel="guidance" class="hidden">
           <p class="muted small">Goes to the guidance node and to the vision node (real target sizes, camera focal length).</p>
           <div id="guidanceForm"></div>
@@ -84,7 +84,7 @@
       <div class="panel">
         <h2>Pool map</h2>
         <div class="canvas-wrap"><canvas id="setupMap" class="map"></canvas><div class="tooltip hidden" id="setupMapTip"></div></div>
-        <p class="muted small" id="placingHint">Numbers are the objective order. ⬡ is the octagon. Arrows show the waypoint heading.</p>
+        <p class="muted small" id="placingHint">Numbers are the objective order. The green arrow is the start point (0, 0). Arrows show the waypoint heading.</p>
       </div>
       <div class="panel">
         <h2>Checks</h2>

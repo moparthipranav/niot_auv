@@ -59,6 +59,23 @@ def test_switched_off_objectives_are_left_out_and_not_checked(defaults):
     assert all("enabled" not in o for o in config_tools.planner_section(prepared)["objectives"])
 
 
+def test_pool_layout_is_left_out_of_the_planner_file(defaults):
+    params = config_tools.planner_section(defaults["mission_config"])
+    params["pool_layout"] = {"length_ahead_m": 4.0, "width_across_m": 3.0, "start_position": "middle of an edge"}
+    assert check(defaults)["errors"] == []
+    prepared = config_tools.prepare_mission_config(defaults["mission_config"])
+    assert "pool_layout" not in config_tools.planner_section(prepared)
+    assert "pool_layout" in params  # the profile keeps it
+
+
+def test_abort_boundary_must_leave_room_around_the_start(defaults):
+    arena = config_tools.planner_section(defaults["mission_config"])["arena"]
+    arena["min_x_m"] = -0.05
+    assert any("only 0.05 m from the start point" in w for w in check(defaults)["warnings"])
+    arena["min_x_m"] = 0.5
+    assert any("start point (0, 0) is outside" in e for e in check(defaults)["errors"])
+
+
 def test_nothing_switched_on_is_an_error(defaults):
     for obj in objectives(defaults):
         obj["enabled"] = False

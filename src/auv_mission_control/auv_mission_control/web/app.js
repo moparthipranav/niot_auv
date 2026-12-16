@@ -12,6 +12,7 @@ const ENUMS = {
   camera: ['front', 'bottom'],
   pattern: ['SWEEP', 'LAWNMOWER'],
   action_type: ['NONE', 'DROP_MARKER', 'FIRE_TORPEDO'],
+  start_position: ['middle of an edge', 'corner, pool to its right', 'corner, pool to its left'],
 };
 const END_STAGES = ['MISSION_COMPLETE', 'SAFETY_SURFACE_COMPLETE', 'ABORTED_BEFORE_START'];
 const COLORS = ['#0b5cad', '#d9480f', '#2b8a3e', '#862e9c', '#c2255c', '#1098ad', '#5c940d', '#e67700'];
@@ -29,6 +30,11 @@ const HINTS = {
   max_correction_m: 'Ignore sightings further than this from the octagon waypoint (m).',
   look_timeout_sec: 'Time for one turn on the spot looking for it.',
   safe_min_depth_m: 'Shallowest depth a waypoint should use (m).',
+  length_ahead_m: 'Pool size straight ahead of the AUV at the start (m).',
+  width_across_m: 'Pool size across the AUV at the start (m).',
+  start_position: 'Where the AUV is when the Pi daemon starts, facing into the pool.',
+  start_from_wall_m: 'Wall behind the AUV to the AUV centre at the start (m). Also used for the side wall when starting in a corner.',
+  wall_margin_m: 'Keep this far from the walls when fitting the abort boundary (m).',
   safe_max_depth_m: 'Going deeper than this aborts the mission (m).',
   pos_tolerance_m: 'The waypoint counts as reached within this distance (m).',
   yaw_tolerance_deg: 'Heading counts as reached within this many degrees.',
@@ -170,6 +176,7 @@ function setConfig(cfg, profileName, dirty = false) {
   S.cfg.launch = Object.assign({}, S.defaults.launch, S.cfg.launch || {});
   S.profileName = profileName;
   S.dirty = dirty;
+  poolMessage = '';
   S.placing = null;
   $('#dirty').classList.toggle('hidden', !dirty);
   if (!dirty) localStorage.removeItem('auvmc.draft');
@@ -278,7 +285,8 @@ function renderSetup() {
   const p = planner();
   const mission = $('#missionForm');
   mission.innerHTML = '';
-  renderFields(mission, p, () => changed(), { skip: ['objectives'] });
+  renderPoolLayout();
+  renderFields(mission, p, () => changed(), { skip: ['objectives', 'pool_layout'] });
 
   const guidance = $('#guidanceForm');
   guidance.innerHTML = '';
@@ -388,7 +396,7 @@ function uniqueId(base) {
 function placingHint() {
   const i = S.placing;
   $('#placingHint').innerHTML = i === null
-    ? 'Numbers are the objective order. ⬡ is the octagon. Arrows show the waypoint heading.'
+    ? 'Numbers are the objective order. The green arrow is the start point (0, 0). Arrows show the waypoint heading.'
     : `<b>Click the map to place ${esc(objectives()[i].id)}.</b> Press Place again to cancel.`;
 }
 
@@ -519,6 +527,92 @@ function niceStep(range, target) {
 }
 
 /* Pool map: x to the right, y up. Returns the transform for click handling. */
+// ---- pool layout (map only; the planner never sees it) ----
+// The AUV's start is (0, 0): x straight ahead, y to its right, as the Pi measures it.
+function poolRect(cfg) {
+  const pl = planner(cfg).pool_layout;
+  if (!pl) return null;
+  const L = Number(pl.length_ahead_m) || 0, W = Number(pl.width_across_m) || 0, gap = Number(pl.start_from_wall_m) || 0;
+  if (L <= 0 || W <= 0) return null;
+  const x0 = -gap, x1 = L - gap;
+  if (pl.start_position === 'corner, pool to its right') return { x0, x1, y0: -gap, y1: W - gap };
+  if (pl.start_position === 'corner, pool to its left') return { x0, x1, y0: -(W - gap), y1: gap };
+  return { x0, x1, y0: -W / 2, y1: W / 2 };
+}
+const round2 = (v) => Math.round(v * 100) / 100;
+let poolMessage = '';
+const START_CLEARANCE_M = 0.15;
+
+function renderPoolLayout() {
+  const box = $('#poolLayout');
+  box.innerHTML = '';
+  const p = planner();
+  const det = document.createElement('details');
+  det.className = 'group';
+  det.open = true;
+  det.innerHTML = '<summary>Pool layout</summary><p class="muted small">Draws the real pool on the map around the start point (0, 0). '
+    + 'Map only: the planner uses the abort boundary below.</p>';
+  box.appendChild(det);
+  if (!p.pool_layout) {
+    const add = document.createElement('button');
+    add.className = 'btn';
+    add.textContent = 'Describe the pool';
+    add.onclick = () => {
+      p.pool_layout = { length_ahead_m: 4.0, width_across_m: 3.0, start_position: 'middle of an edge', start_from_wall_m: 0.3, wall_margin_m: 0.3 };
+      changed({ rerender: true });
+    };
+    det.appendChild(add);
+    return;
+  }
+  renderFields(det, p.pool_layout, () => changed());
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.style.flexWrap = 'wrap';
+  const objs = enabledObjectives();
+  row.innerHTML = `<button class="btn" data-pool="fit">Fit the abort boundary to the pool</button>
+    <span class="row" style="gap:.3rem"><button class="btn" data-pool="centre">Put at the pool centre:</button>
+    <select id="poolCentreObj">${objs.map((o) => `<option>${esc(o.id)}</option>`).join('')}</select></span>
+    <button class="btn" data-pool="octagon">Surface at the start point</button>
+    <button class="btn" data-pool="remove">Remove pool layout</button>`;
+  det.appendChild(row);
+  const result = document.createElement('div');
+  result.className = 'muted small';
+  result.textContent = poolMessage;
+  det.appendChild(result);
+  row.onclick = (e) => {
+    const act = e.target.dataset && e.target.dataset.pool;
+    if (!act) return;
+    const r = poolRect();
+    if (act === 'remove') { delete p.pool_layout; changed({ rerender: true }); return; }
+    if (!r) { result.textContent = 'Set the pool length and width first.'; return; }
+    let message = '';
+    if (act === 'fit') {
+      const m = Math.max(0, Number(p.pool_layout.wall_margin_m) || 0);
+      p.arena = p.arena || {};
+      // never closer than START_CLEARANCE_M to the start point, or a small drift there would abort
+      const c = START_CLEARANCE_M;
+      Object.assign(p.arena, {
+        min_x_m: round2(Math.min(r.x0 + m, -c)), max_x_m: round2(Math.max(r.x1 - m, c)),
+        min_y_m: round2(Math.min(r.y0 + m, -c)), max_y_m: round2(Math.max(r.y1 - m, c)),
+      });
+      message = `Abort boundary: x ${p.arena.min_x_m} … ${p.arena.max_x_m}, y ${p.arena.min_y_m} … ${p.arena.max_y_m}`;
+    } else if (act === 'centre') {
+      const obj = objs.find((o) => o.id === $('#poolCentreObj').value);
+      if (!obj) { result.textContent = 'No objective is switched on.'; return; }
+      obj.waypoint = obj.waypoint || { x: 0, y: 0, z: 1.0, yaw_deg: 0 };
+      obj.waypoint.x = round2((r.x0 + r.x1) / 2);
+      obj.waypoint.y = round2((r.y0 + r.y1) / 2);
+      message = `${obj.id} waypoint: x ${obj.waypoint.x}, y ${obj.waypoint.y}`;
+    } else if (act === 'octagon') {
+      p.mission = p.mission || {};
+      p.mission.octagon_waypoint = Object.assign({ z: 0.05, yaw_deg: 0 }, p.mission.octagon_waypoint || {}, { x: 0, y: 0 });
+      message = 'Surfacing point (octagon) set to the start point.';
+    }
+    poolMessage = message;
+    changed({ rerender: true });
+  };
+}
+
 function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing = null } = {}) {
   const c = setupCanvas(canvas);
   if (!c || !cfg) return null;
@@ -528,13 +622,18 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   const mission = p.mission || {};
   const objs = (p.objectives || []).filter((o) => o.enabled !== false && o.waypoint);
   const poolW = Number(arena.width_x_m) || 0, poolL = Number(arena.length_x_m ?? arena.length_y_m) || 0;
-  const xs = [0, poolW, arena.min_x_m, arena.max_x_m], ys = [0, poolL, arena.min_y_m, arena.max_y_m];
+  // A described pool sits around the start point; otherwise the old drawing with a corner at (0, 0)
+  const pool = poolRect(cfg) || (poolW && poolL ? { x0: 0, x1: poolW, y0: 0, y1: poolL } : null);
+  const xs = [0, arena.min_x_m, arena.max_x_m], ys = [0, arena.min_y_m, arena.max_y_m];
+  if (pool) { xs.push(pool.x0, pool.x1); ys.push(pool.y0, pool.y1); }
   objs.forEach((o) => { xs.push(o.waypoint.x); ys.push(o.waypoint.y); });
   if (mission.octagon_waypoint) { xs.push(mission.octagon_waypoint.x); ys.push(mission.octagon_waypoint.y); }
   track.forEach((t) => { xs.push(t[1]); ys.push(t[2]); });
   if (pose) { xs.push(pose.x); ys.push(pose.y); }
   const fx = xs.filter((v) => typeof v === 'number' && Number.isFinite(v)), fy = ys.filter((v) => typeof v === 'number' && Number.isFinite(v));
-  let minX = Math.min(...fx) - 1, maxX = Math.max(...fx) + 1, minY = Math.min(...fy) - 1, maxY = Math.max(...fy) + 1;
+  const span = Math.max(Math.max(...fx) - Math.min(...fx), Math.max(...fy) - Math.min(...fy), 1);
+  const edge = Math.min(1, Math.max(0.3, span * 0.08));  // room around a small pool without shrinking it
+  let minX = Math.min(...fx) - edge, maxX = Math.max(...fx) + edge, minY = Math.min(...fy) - edge, maxY = Math.max(...fy) + edge;
   const pad = 26;
   const scale = Math.min((w - 2 * pad) / (maxX - minX || 1), (h - 2 * pad) / (maxY - minY || 1));
   const ox = (w - scale * (maxX - minX)) / 2, oy = (h - scale * (maxY - minY)) / 2;
@@ -555,10 +654,17 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   ctx.fillText('x →', w - 30, h - 4);
   ctx.fillText('y ↑', 3, 12);
   // pool and safe area
-  if (poolW && poolL) {
+  if (pool) {
     ctx.fillStyle = 'rgba(11,92,173,0.05)'; ctx.strokeStyle = '#7fa6d1'; ctx.lineWidth = 2;
-    ctx.fillRect(X(0), Y(poolL), poolW * scale, poolL * scale);
-    ctx.strokeRect(X(0), Y(poolL), poolW * scale, poolL * scale);
+    ctx.fillRect(X(pool.x0), Y(pool.y1), (pool.x1 - pool.x0) * scale, (pool.y1 - pool.y0) * scale);
+    ctx.strokeRect(X(pool.x0), Y(pool.y1), (pool.x1 - pool.x0) * scale, (pool.y1 - pool.y0) * scale);
+  }
+  // start point: where the Pi daemon was started, facing +x
+  {
+    const sx = X(0), sy = Y(0), k = 9;
+    ctx.beginPath(); ctx.moveTo(sx + k, sy); ctx.lineTo(sx - k * 0.7, sy - k * 0.7); ctx.lineTo(sx - k * 0.7, sy + k * 0.7); ctx.closePath();
+    ctx.fillStyle = '#2b8a3e'; ctx.fill();
+    ctx.font = 'bold 11px system-ui'; ctx.fillText('start', sx - 14, sy - 12);
   }
   if (['min_x_m', 'max_x_m', 'min_y_m', 'max_y_m'].every((k) => typeof arena[k] === 'number')) {
     ctx.setLineDash([6, 4]); ctx.strokeStyle = '#b42318'; ctx.lineWidth = 1.2;
@@ -568,14 +674,19 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   }
   // octagon
   if (mission.octagon_waypoint) {
-    const o = mission.octagon_waypoint, r = 1.0 * scale;
+    // A marker, not to scale; faded in single-task mode, which surfaces in place
+    const o = mission.octagon_waypoint, r = Math.max(7, Math.min(0.35 * scale, 18));
+    const unused = cfg.launch && cfg.launch.mode === 'task';
+    ctx.globalAlpha = unused ? 0.4 : 1;
     ctx.beginPath();
     for (let k = 0; k < 8; k += 1) {
       const a = Math.PI / 8 + (k * Math.PI) / 4;
       ctx[k ? 'lineTo' : 'moveTo'](X(o.x) + r * Math.cos(a), Y(o.y) - r * Math.sin(a));
     }
     ctx.closePath(); ctx.fillStyle = 'rgba(134,46,156,0.12)'; ctx.fill(); ctx.strokeStyle = '#862e9c'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#862e9c'; ctx.font = 'bold 12px system-ui'; ctx.fillText('octagon', X(o.x) - 22, Y(o.y) + r + 14);
+    ctx.fillStyle = '#862e9c'; ctx.font = 'bold 12px system-ui';
+    ctx.fillText(unused ? 'octagon (not used: single task)' : 'octagon', X(o.x) - 22, Y(o.y) + r + 14);
+    ctx.globalAlpha = 1;
   }
   // path between objectives
   ctx.setLineDash([4, 4]); ctx.strokeStyle = '#9aa6b8'; ctx.lineWidth = 1.2; ctx.beginPath();
