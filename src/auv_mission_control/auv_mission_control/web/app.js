@@ -621,9 +621,8 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   const arena = p.arena || {};
   const mission = p.mission || {};
   const objs = (p.objectives || []).filter((o) => o.enabled !== false && o.waypoint);
-  const poolW = Number(arena.width_x_m) || 0, poolL = Number(arena.length_x_m ?? arena.length_y_m) || 0;
-  // A described pool sits around the start point; otherwise the old drawing with a corner at (0, 0)
-  const pool = poolRect(cfg) || (poolW && poolL ? { x0: 0, x1: poolW, y0: 0, y1: poolL } : null);
+  // The pool is drawn only when described: where it sits depends on where the AUV starts
+  const pool = poolRect(cfg);
   const xs = [0, arena.min_x_m, arena.max_x_m], ys = [0, arena.min_y_m, arena.max_y_m];
   if (pool) { xs.push(pool.x0, pool.x1); ys.push(pool.y0, pool.y1); }
   objs.forEach((o) => { xs.push(o.waypoint.x); ys.push(o.waypoint.y); });
@@ -730,6 +729,10 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   };
   if (pose) vehicle(pose.x, pose.y, pose.yaw || 0, '#111827');
   if (cursor) vehicle(cursor[1], cursor[2], cursor[4] || 0, '#d9480f');
+  if (!pool) {
+    ctx.fillStyle = '#8a94a6'; ctx.font = '12px system-ui';
+    ctx.fillText('Pool walls not drawn: describe the pool in Setup → Mission & arena → Pool layout', 34, h - 22);
+  }
   if (placing !== null) { ctx.fillStyle = '#d9480f'; ctx.font = 'bold 13px system-ui'; ctx.fillText('Click to place the waypoint', 34, 18); }
   return { toWorld };
 }
