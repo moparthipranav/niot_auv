@@ -567,7 +567,10 @@ class GuidanceServoServer(Node):
                         vx = 0.0
 
                     yaw_rate = _clamp(1.0 * _normalize_angle(desired_yaw - yaw), -self._max_yaw_rate, self._max_yaw_rate)
-                    z_cmd = _clamp(tz, z - self._max_vz * 0.5, z + self._max_vz * 0.5) if mode != "SURFACE_OCTAGON" else tz
+                    # Send the target depth itself: the Pi ramps its own depth setpoint
+                    # (0.15 m/s down, 0.10 m/s up). Clamping around the measured depth capped
+                    # the Pi's depth error at 7.5 cm, so a sinking vehicle was never pulled back.
+                    z_cmd = tz
 
                     self._publish_setpoint(mode, vx=vx, vy=0.0, z_des=z_cmd, yaw_des=desired_yaw, yaw_rate_des=yaw_rate)
                     goal_handle.publish_feedback(feedback)

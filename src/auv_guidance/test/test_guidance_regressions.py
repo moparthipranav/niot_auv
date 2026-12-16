@@ -309,3 +309,21 @@ def test_gate_is_crossed_above_the_measured_bar(harness):
     harness.x = 4.1
     wait_for(result.done)
     assert result.result().result.outcome_code == "REACHED"
+
+
+def test_transit_sends_the_target_depth_not_one_near_the_measured_depth(harness):
+    # The vehicle has sunk well below a shallow transit target
+    harness.z = 0.65
+    wait_for(lambda: abs(harness.server._get_current_pose()[2] - 0.65) < 0.01)
+    goal = ExecuteGuidance.Goal(mode="TRANSIT_POSE", timeout_sec=5.0, pos_tolerance=0.3)
+    goal.target_pose.pose.position.x = 2.0
+    goal.target_pose.pose.position.z = 0.2
+    goal.target_pose.pose.orientation.w = 1.0
+    accepted = harness.client.send_goal_async(goal)
+    wait_for(accepted.done)
+    wait_for(lambda: any(s.mode == "TRANSIT_POSE" for s in harness.setpoints))
+    time.sleep(0.3)
+    transit = [s for s in harness.setpoints if s.mode == "TRANSIT_POSE"]
+    # The full 0.45 m error reaches the Pi, so its depth controller pulls the vehicle back up
+    assert all(s.z_des == pytest.approx(0.2) for s in transit)
+    harness.client._cancel_goal_async(accepted.result())
