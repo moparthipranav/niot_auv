@@ -16,7 +16,7 @@ if [ "$1" = "--stop" ]; then
 fi
 
 if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-    "$SCRIPT_DIR/start-auv.sh" --detach "$@"
+    bash "$SCRIPT_DIR/start-auv.sh" --detach "$@"
     sleep 2
 elif [ "$(docker inspect -f '{{.Config.AttachStdin}}' "$CONTAINER_NAME")" = "true" ]; then
     echo "WARNING: '$CONTAINER_NAME' was started in a terminal by start-auv.sh. Leaving that"
