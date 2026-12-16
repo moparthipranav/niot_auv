@@ -37,7 +37,9 @@ as usual; the **Pi telemetry** check turns green once it talks over the UART.
    octagon and guidance setting. **Raw YAML** covers anything the forms do not show.
    **Checks** lists errors, which block the launch (for example a waypoint outside the
    arena or deeper than the safe depth), and warnings. Save the settings as a
-   **profile**; unsaved edits are also kept in the browser.
+   **profile**; unsaved edits are also kept in the browser. Under *Mission & arena*,
+   **Pool layout** draws the real pool around the start point, fits the abort boundary
+   to it and puts an objective at its centre.
 2. **Launch**: full mission or one objective, the YOLO server, cameras and UART.
    - **Check hardware** looks for the UART device, the cameras and the YOLO server
      before you launch.
@@ -45,6 +47,12 @@ as usual; the **Pi telemetry** check turns green once it talks over the UART.
    - **Pre-flight** then shows live whether the Pi, odometry, DVL lock, planner and
      YOLO are ready. The camera buttons show what each camera sees.
    - **Start mission** after a delay, for example 30 s, to put the AUV in the water.
+     Positions count from the start point (0, 0), x straight ahead. With *Zero the
+     position when the countdown ends* (on by default), where the AUV is at the end of
+     the countdown becomes (0, 0) and its heading +x; **Zero position now** does the same
+     at once. Without it, (0, 0) is where the AUV was when the Pi daemon started, and
+     a mission that would start outside the abort boundary is refused. Zeroing needs
+     the Pi daemon from this repository version or later.
    - **Abort & surface** ends the mission with the emergency surface.
    - **Stop nodes** cuts the thrusters at once.
 3. **Live**: stage, time left, depth, heading, DVL, the Pi's state, objective results,

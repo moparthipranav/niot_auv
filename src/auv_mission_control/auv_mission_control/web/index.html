@@ -151,7 +151,13 @@
         <div id="startIdle">
           <div class="form-row"><label>Start after</label><div class="row"><input type="number" id="startDelay" value="30" min="0" max="600" step="5"> <span>seconds</span></div></div>
           <p class="muted small">Time to put the AUV in the water and step back. The countdown runs on the Jetson, so it carries on if the Wi-Fi drops.</p>
-          <button class="btn go big" id="startBtn">Start mission</button>
+          <label class="row small" style="gap:.4rem"><input type="checkbox" id="zeroAtStart" checked>
+            Zero the position when the countdown ends</label>
+          <p class="muted small">Where the AUV is then becomes the start point (0, 0) and its heading becomes +x, so have it at the start, facing into the pool.</p>
+          <div class="row">
+            <button class="btn go big" id="startBtn">Start mission</button>
+            <button class="btn" id="zeroBtn" title="Make where the AUV is now (0, 0), facing +x">Zero position now</button>
+          </div>
         </div>
         <div id="startCounting" class="hidden">
           <div class="muted" style="text-align:center">Thrusters start in</div>

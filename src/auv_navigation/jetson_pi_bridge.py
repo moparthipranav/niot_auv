@@ -12,7 +12,7 @@ import rclpy
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import Bool, Float32, Int32, Int32MultiArray
+from std_msgs.msg import Bool, Empty, Float32, Int32, Int32MultiArray
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint
 from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
@@ -64,6 +64,8 @@ class JetsonPiBridge(Node):
         self.create_subscription(MotionSetpoint, "/guidance/setpoint", self._setpoint_cb, 10)
         self.create_subscription(Bool, "/control/enable", self._enable_cb, 10)
         self.create_subscription(Int32, "/gripper/pwm", self._gripper_cb, 10)
+        # Make the AUV's present position (0, 0), facing +x. The Pi ignores it while enabled.
+        self.create_subscription(Empty, "/navigation/reset_origin", self._reset_origin_cb, 10)
 
         self._stop = threading.Event()
         self._rx_thread = threading.Thread(target=self._serial_rx_loop, daemon=True)
@@ -149,6 +151,10 @@ class JetsonPiBridge(Node):
             "type": "enable",
             "enabled": bool(msg.data),
         })
+
+    def _reset_origin_cb(self, _msg: Empty) -> None:
+        self.get_logger().info("Asking the Pi to zero the position here")
+        self._send_packet({"type": "reset_origin"})
 
     def _gripper_cb(self, msg: Int32) -> None:
         self._send_packet({

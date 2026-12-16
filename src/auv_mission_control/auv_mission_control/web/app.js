@@ -919,11 +919,17 @@ $('#stopBtn').onclick = async () => {
 $('#startBtn').onclick = async () => {
   const delay = Math.max(0, Number($('#startDelay').value) || 0);
   const ready = S.state && S.state.preflight.find((c) => c.id === 'ready');
-  const failing = S.state ? S.state.preflight.filter((c) => c.level === 'fail').map((c) => c.label) : [];
+  const zeroing = $('#zeroAtStart').checked;  // a position outside the boundary is fixed by the zeroing
+  const failing = S.state ? S.state.preflight.filter((c) => c.level === 'fail' && !(zeroing && c.id === 'position')).map((c) => c.label) : [];
   const warn = failing.length ? `<p style="color:var(--fail)"><b>Failing checks:</b> ${esc(failing.join(', '))}. The planner will not start until they pass.</p>` : '';
   const notReady = ready && ready.level !== 'ok' ? `<p class="small">${esc(ready.detail)}: it starts as soon as it is ready.</p>` : '';
-  if (!(await dialog('Start the mission?', `<p>The thrusters will start <b>${delay} s</b> after you press Start. Is the AUV in the water, and is everyone clear?</p>${warn}${notReady}`, { ok: `Start in ${delay} s`, danger: true }))) return;
-  try { await api('POST', '/api/start', { delay_sec: delay }); poll(); } catch (e) { toast(e.message, true); }
+  const zero = zeroing;
+  const zeroText = zero ? '<p>When the countdown ends, the position is zeroed: the AUV must then be at the start, facing into the pool.</p>' : '';
+  if (!(await dialog('Start the mission?', `<p>The thrusters will start <b>${delay} s</b> after you press Start. Is the AUV in the water, and is everyone clear?</p>${zeroText}${warn}${notReady}`, { ok: `Start in ${delay} s`, danger: true }))) return;
+  try { await api('POST', '/api/start', { delay_sec: delay, zero_position: zero }); poll(); } catch (e) { toast(e.message, true); }
+};
+$('#zeroBtn').onclick = async () => {
+  try { await api('POST', '/api/zero_position', {}); toast('Zero position sent: the Odometry check should show x 0, y 0'); poll(); } catch (e) { toast(e.message, true); }
 };
 $('#cancelStart').onclick = async () => { try { await api('POST', '/api/cancel_start', {}); poll(); } catch (e) { toast(e.message, true); } };
 async function abort() {
@@ -956,6 +962,7 @@ function updateLaunchButtons() {
   $('#stopBtn').disabled = !running;
   const started = st && st.run && st.run.start_command_at;
   $('#startBtn').disabled = !running || !!started;
+  $('#zeroBtn').disabled = !running || !!started;
 }
 
 // ======================= polling =======================

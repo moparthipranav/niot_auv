@@ -156,6 +156,7 @@ class SharedState:
         self.setpoint: Optional[dict] = None
         self.setpoint_mono: Optional[float] = None
         self.gripper_pwm: int = NEUTRAL_PWM
+        self.origin_reset_pending: bool = False  # set by a reset_origin packet, used by the control loop
 
     def update_sensor(self, key: str, values: list) -> None:
         with self.lock:
@@ -190,6 +191,8 @@ class SharedState:
                 self.setpoint_mono = time.monotonic()
             elif msg_type == 'gripper':
                 self.gripper_pwm = int(clamp(float(pkt.get('pwm', NEUTRAL_PWM)), 1000.0, 2000.0))
+            elif msg_type == 'reset_origin':
+                self.origin_reset_pending = True
             elif 'enabled' in pkt:
                 self.enabled = bool(pkt['enabled'])
 
@@ -291,6 +294,8 @@ def uart_cmd_listener(uart, state: SharedState, stop: threading.Event) -> None:
             if en_val != last_en:
                 print(f'[UART RX] enable={en_val}', flush=True)
                 last_en = en_val
+        elif msg_type == 'reset_origin':
+            print('[UART RX] reset_origin', flush=True)
         elif msg_type == 'gripper':
             g_val = int(pkt.get('pwm', NEUTRAL_PWM))
             if g_val != last_grip:
@@ -438,8 +443,10 @@ def main() -> None:
     current_pwms = [NEUTRAL_PWM] * len(PINS)
     write_pwms(current_pwms)
 
-    # Odometry & controller state
+    # Odometry & controller state. (0, 0) and heading 0 are where the AUV was at start-up, or
+    # when the Jetson last sent reset_origin (the UI's Zero position button).
     pos_x, pos_y = 0.0, 0.0
+    fake_x, fake_y = 10.0, 14.0  # --fake-odom position until the first reset_origin
     vx_est, vy_est, vz_est = 0.0, 0.0, 0.0
     start_yaw_deg: Optional[float] = None
     gyro_yaw_deg: Optional[float] = None
@@ -478,6 +485,20 @@ def main() -> None:
             dt = max(1e-3, now - last_mono)
             last_mono = now
 
+            with state.lock:
+                reset_origin = state.origin_reset_pending
+                state.origin_reset_pending = False
+                reset_refused = reset_origin and state.enabled
+            if reset_refused:
+                print('[ORIGIN] Zero position refused: thrusters are enabled', flush=True)
+            elif reset_origin:
+                pos_x, pos_y = 0.0, 0.0
+                fake_x, fake_y = 0.0, 0.0
+                # The next INS attitude becomes heading 0 (straight ahead = +x)
+                start_yaw_deg = None
+                gyro_yaw_deg = None
+                print('[ORIGIN] Position zeroed: here is (0, 0), straight ahead is +x', flush=True)
+
             if args.fake_odom:
                 cur_pitch = 0.0
                 cur_roll = 0.0
@@ -485,7 +506,7 @@ def main() -> None:
                 start_yaw_deg = 0.0
                 gx = gy = gz = 0.0
                 vx_est = vy_est = vz_est = 0.0
-                pos_x, pos_y = 10.0, 14.0
+                pos_x, pos_y = fake_x, fake_y
                 cur_depth = 1.0
                 altitude = 1.0
                 odom_valid = True

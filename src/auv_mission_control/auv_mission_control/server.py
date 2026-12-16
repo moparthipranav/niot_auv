@@ -145,7 +145,12 @@ def make_handler(controller: MissionController):
             if route == ("POST", "launch"):
                 return self._json(controller.launch(self._body()))
             if route == ("POST", "start"):
-                return self._json(controller.start(float(self._body().get("delay_sec", 0))))
+                body = self._body()
+                return self._json(controller.start(float(body.get("delay_sec", 0)),
+                                                   zero_position=bool(body.get("zero_position", True))))
+            if route == ("POST", "zero_position"):
+                controller.zero_position()
+                return self._json({"ok": True})
             if route == ("POST", "cancel_start"):
                 controller.cancel_start()
                 return self._json({"ok": True})

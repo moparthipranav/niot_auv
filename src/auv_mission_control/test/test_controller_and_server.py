@@ -53,9 +53,20 @@ class FakeNode:
         self.track = deque()
         self.commands = []
         self.status = None
+        self.odom = None  # (x, y) the Pi reports, or None for no odometry
+        self.zero_works = True  # False: a Pi daemon without reset_origin
+        self.resets = 0
 
     def live(self):
-        return {"status": {"data": dict(self.status), "age": 0.1}} if self.status else {}
+        live = {"status": {"data": dict(self.status), "age": 0.1}} if self.status else {}
+        if self.odom is not None:
+            live["odom"] = {"data": {"x": self.odom[0], "y": self.odom[1], "z": 0.0}, "age": 0.1}
+        return live
+
+    def reset_origin(self, repeats=3):
+        self.resets += 1
+        if self.zero_works and self.odom is not None:
+            self.odom = (0.0, 0.0)
 
     def send_command(self, command, repeats=5):
         self.commands.append(command)
@@ -157,6 +168,60 @@ def test_cancelled_countdown_sends_no_start(setup):
     time.sleep(1.0)
     assert "start" not in node.commands
     assert controller.state()["countdown"] is None
+
+
+def events(controller):
+    path = controller.runs_dir / controller.state()["run"]["run_id"] / "telemetry.jsonl"
+    return [r["data"]["text"] for r in read_records(path) if r["topic"] == "event"]
+
+
+def test_position_is_zeroed_when_the_countdown_ends(setup):
+    controller, node, _ = setup
+    node.odom = (10.0, 14.0)  # e.g. --fake-odom, far outside the pool
+    controller.launch(controller.defaults())
+    controller.start(0.1)
+    wait_for(lambda: "start" in node.commands)
+    assert node.resets == 1 and node.odom == (0.0, 0.0)
+    assert "The Pi reports position (0, 0)" in events(controller)
+
+
+def test_start_is_cancelled_if_the_pi_cannot_zero_and_is_outside(setup):
+    controller, node, _ = setup
+    node.odom, node.zero_works = (50.0, 50.0), False
+    controller.launch(controller.defaults())
+    controller.start(0.1)
+    wait_for(lambda: controller.state()["countdown"] is None, timeout=10)
+    time.sleep(0.3)
+    assert "start" not in node.commands
+    assert any(t.startswith("Start cancelled: the Pi did not zero") for t in events(controller))
+
+
+def test_start_without_zeroing_refuses_a_position_outside(setup):
+    controller, node, _ = setup
+    node.odom = (50.0, 50.0)
+    controller.launch(controller.defaults())
+    checks = {c["id"]: c for c in controller.preflight(run=controller.state()["run"])}
+    assert checks["position"]["level"] == "fail"
+    with pytest.raises(ControllerError, match="would abort at once"):
+        controller.start(0, zero_position=False)
+    node.odom = (0.0, 0.0)
+    checks = {c["id"]: c for c in controller.preflight(run=controller.state()["run"])}
+    assert checks["position"]["level"] == "ok"
+    controller.start(0, zero_position=False)
+    wait_for(lambda: "start" in node.commands)
+    assert node.resets == 0
+
+
+def test_zero_position_needs_running_nodes_and_no_start(setup):
+    controller, node, _ = setup
+    with pytest.raises(ControllerError, match="Launch the nodes first"):
+        controller.zero_position()
+    controller.launch(controller.defaults())
+    controller.zero_position()
+    assert node.resets == 1
+    node.status = {"mission_started": True}
+    with pytest.raises(ControllerError, match="has started"):
+        controller.zero_position()
 
 
 def test_start_needs_running_nodes(setup):

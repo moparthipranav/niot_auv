@@ -4,6 +4,7 @@ Everything here keeps working when the laptop's connection drops, as it does und
 the countdown, the mission, the recording and the automatic stop all run on the Jetson.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -14,7 +15,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -25,6 +26,8 @@ PROFILE_NAME = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 RUN_FILES = ("run.json", "summary.json", "mission_config.yaml", "guidance_params.yaml",
              "telemetry.jsonl", "launch.log")
 FRESH_SEC = 1.0  # live data older than this counts as missing
+ZERO_CONFIRM_SEC = 3.0  # wait this long for the Pi to report (0, 0) after Zero position
+ZERO_TOLERANCE_M = 0.2
 STOP_WAIT_SEC = (20.0, 5.0)  # after SIGINT, then after SIGTERM, before SIGKILL
 
 
@@ -191,6 +194,7 @@ class MissionController:
                 "profile": payload.get("profile_name", ""),
                 "notes": str(payload.get("notes", ""))[:2000],
                 "launch": launch,
+                "arena": config_tools.arena_bounds(mission),
                 "command": cmd,
                 "warnings": result["warnings"],
                 "start_command_at": None,
@@ -231,7 +235,30 @@ class MissionController:
         if self._run is not None and self._run_dir is not None:
             _write_json(self._run_dir / "run.json", self._run)
 
-    def start(self, delay_sec: float) -> dict:
+    def _position(self) -> Optional[Tuple[float, float]]:
+        odom = self.node.live().get("odom")
+        if odom is None or odom["age"] > FRESH_SEC:
+            return None
+        return float(odom["data"]["x"]), float(odom["data"]["y"])
+
+    def _position_problem(self) -> Optional[Tuple[str, str]]:
+        position = self._position()
+        if position is None or self._run is None:
+            return None
+        return config_tools.position_problem(self._run.get("arena"), *position)
+
+    def zero_position(self) -> None:
+        """Make where the AUV is now (0, 0), facing +x. Only before the mission starts."""
+        with self._lock:
+            if not self.running():
+                raise ControllerError("Launch the nodes first", status=409)
+            status = (self.node.live().get("status") or {}).get("data") or {}
+            if status.get("mission_started") or (self._run and self._run.get("start_command_at")):
+                raise ControllerError("The mission has started: the position can no longer be zeroed", status=409)
+            self._event("zero", "Zero position sent to the Pi")
+        self.node.reset_origin()
+
+    def start(self, delay_sec: float, zero_position: bool = True) -> dict:
         delay_sec = max(0.0, min(float(delay_sec), 600.0))
         with self._lock:
             if not self.running():
@@ -240,14 +267,45 @@ class MissionController:
                 raise ControllerError("The start was already sent", status=409)
             if self._countdown is not None:
                 raise ControllerError("A countdown is already running", status=409)
+            problem = None if zero_position else self._position_problem()
+            if problem and problem[0] == "fail":
+                raise ControllerError("Not started: the mission would abort at once. " + problem[1], status=409)
             cancel = threading.Event()
-            self._countdown = {"start_at": time.time() + delay_sec, "cancel": cancel}
-            self._event("countdown", f"Start countdown: {delay_sec:.0f} s")
-        threading.Thread(target=self._count_down, args=(delay_sec, cancel), daemon=True).start()
-        return {"start_at": self._countdown["start_at"]}
+            start_at = time.time() + delay_sec
+            self._countdown = {"start_at": start_at, "cancel": cancel, "zero": bool(zero_position)}
+            self._event("countdown", f"Start countdown: {delay_sec:.0f} s"
+                        + (", then zero the position" if zero_position else ""))
+        threading.Thread(target=self._count_down, args=(delay_sec, cancel, bool(zero_position)), daemon=True).start()
+        return {"start_at": start_at}  # the countdown may already be over with no delay
 
-    def _count_down(self, delay_sec: float, cancel: threading.Event) -> None:
+    def _zero_before_start(self, cancel: threading.Event) -> bool:
+        """Zero the position and wait until the Pi reports it. False: do not start."""
+        self._event("zero", "Zero position sent to the Pi at the end of the countdown")
+        self.node.reset_origin()
+        deadline = time.monotonic() + ZERO_CONFIRM_SEC
+        while time.monotonic() < deadline:
+            if cancel.wait(0.1):
+                return False
+            position = self._position()
+            if position is not None and math.hypot(*position) < ZERO_TOLERANCE_M:
+                self._event("zero", "The Pi reports position (0, 0)")
+                return True
+        position = self._position()
+        problem = None if position is None else config_tools.position_problem((self._run or {}).get("arena"), *position)
+        if problem and problem[0] == "fail":
+            self._event("error", "Start cancelled: the Pi did not zero the position (is its daemon up to "
+                        "date?) and " + problem[1])
+            return False
+        self._event("warn", "The Pi did not confirm the zero position; starting anyway")
+        return True
+
+    def _count_down(self, delay_sec: float, cancel: threading.Event, zero_position: bool = False) -> None:
         if cancel.wait(delay_sec):
+            return
+        if zero_position and not self._zero_before_start(cancel):
+            with self._lock:
+                if self._countdown is not None and self._countdown["cancel"] is cancel:
+                    self._countdown = None
             return
         with self._lock:
             if self._countdown is None or self._countdown["cancel"] is not cancel or not self.running():
@@ -441,15 +499,25 @@ class MissionController:
             checks.append(self._check("fault", "No Pi fault", "fail" if data.get("fault") else "ok",
                                       data.get("status_msg", "") if data.get("fault") else ""))
         ok, odom = fresh("odom")
+        status_entry = live.get("status")
+        started = bool(status_entry and status_entry["data"].get("mission_started"))
         if not ok:
             checks.append(self._check("odom", "Odometry", "fail",
                                       "none: see the Pi's [TX->JETSON] line for the missing sensor"
                                       if odom is None else f"last {odom['age']:.0f} s ago"))
         else:
-            z = odom["data"]["z"]
-            checks.append(self._check("odom", "Odometry", "ok",
-                                      f"x {odom['data']['x']:.2f}  y {odom['data']['y']:.2f}  depth {z:.2f} m"))
+            x, y, z = odom["data"]["x"], odom["data"]["y"], odom["data"]["z"]
+            checks.append(self._check("odom", "Odometry", "ok", f"x {x:.2f}  y {y:.2f}  depth {z:.2f} m"))
             checks.append(self._check("surface", "At the surface", "ok" if z < 0.3 else "warn", f"depth {z:.2f} m"))
+            if not started and (run or {}).get("arena"):
+                problem = config_tools.position_problem(run["arena"], x, y)
+                if problem is None:
+                    checks.append(self._check("position", "Inside the abort boundary", "ok", f"x {x:.2f}  y {y:.2f}"))
+                else:
+                    level = problem[0]
+                    if self._countdown is not None and self._countdown.get("zero"):
+                        level = "info"  # zeroed when the countdown ends
+                    checks.append(self._check("position", "Inside the abort boundary", level, problem[1]))
         dvl = live.get("dvl")
         if dvl is not None:
             checks.append(self._check("dvl", "DVL bottom lock", "ok" if dvl["data"] else "warn",

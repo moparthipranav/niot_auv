@@ -12,7 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, Float32, Int32, Int32MultiArray, String
+from std_msgs.msg import Bool, Empty, Float32, Int32, Int32MultiArray, String
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint, TargetDetectionArray
 
@@ -120,6 +120,7 @@ class MissionControlNode(Node):
         self._camera_frames: Dict[str, tuple] = {}  # name -> (jpeg, wall time)
 
         self._command_pub = self.create_publisher(String, "/mission/command", 10)
+        self._reset_origin_pub = self.create_publisher(Empty, "/navigation/reset_origin", 10)
         self.create_subscription(String, "/mission/status", self._status_cb, 10)
         self.create_subscription(Odometry, "/odometry/filtered", self._odom_cb, 10)
         self.create_subscription(ControlStatus, "/control/status", self._control_cb, 10)
@@ -151,6 +152,12 @@ class MissionControlNode(Node):
         """Commands are repeated: a single lost message must not leave the AUV waiting."""
         for _ in range(repeats):
             self._command_pub.publish(String(data=command))
+            time.sleep(0.05)
+
+    def reset_origin(self, repeats: int = 3) -> None:
+        """Ask the Pi (through the bridge) to make the present position (0, 0), facing +x."""
+        for _ in range(repeats):
+            self._reset_origin_pub.publish(Empty())
             time.sleep(0.05)
 
     def reset_track(self) -> None:

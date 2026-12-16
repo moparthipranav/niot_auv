@@ -4,7 +4,7 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import yaml
 
@@ -124,6 +124,26 @@ def match_types(value, template, path: str = "", problems: Optional[List[str]] =
 
 
 START_CLEARANCE_M = 0.15  # the abort boundary should leave this much room around the start point
+
+
+def arena_bounds(mission_config: dict) -> Optional[Dict[str, float]]:
+    """The planner's abort boundary, or None when it is not fully set."""
+    arena = planner_section(mission_config).get("arena", {}) or {}
+    bounds = {k: _number(arena.get(k)) for k in ("min_x_m", "max_x_m", "min_y_m", "max_y_m")}
+    return bounds if all(v is not None for v in bounds.values()) else None
+
+
+def position_problem(bounds: Optional[Dict[str, float]], x: float, y: float) -> Optional[Tuple[str, str]]:
+    """("fail" or "warn", why) when this position would abort the mission at the start."""
+    if not bounds:
+        return None
+    clearance = min(x - bounds["min_x_m"], bounds["max_x_m"] - x, y - bounds["min_y_m"], bounds["max_y_m"] - y)
+    if clearance < 0:
+        return "fail", (f"x {x:.2f}, y {y:.2f} is outside the abort boundary: put the AUV at the start "
+                        "and press Zero position")
+    if clearance < START_CLEARANCE_M:
+        return "warn", f"x {x:.2f}, y {y:.2f} is only {clearance:.2f} m inside the abort boundary"
+    return None
 
 
 def _number(value) -> Optional[float]:
