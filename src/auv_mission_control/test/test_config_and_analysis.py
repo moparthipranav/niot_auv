@@ -90,6 +90,26 @@ def test_task_launch_command(tmp_path):
     assert "objective_id:=marker_bin_drop" in cmd and "skip_transit:=true" in cmd
 
 
+def test_empty_launch_setting_is_left_out(tmp_path):
+    cmd = config_tools.launch_command({"mode": "task", "objective_id": "marker_bin_drop", "front_camera": ""},
+                                      tmp_path / "m.yaml", tmp_path / "g.yaml")
+    assert not any(arg.startswith("front_camera:=") for arg in cmd)
+    assert all(not arg.endswith(":=") for arg in cmd)
+
+
+def test_empty_camera_is_an_error_only_when_a_step_uses_it(defaults):
+    defaults["launch"].update(front_camera="", mode="task", objective_id="marker_bin_drop")
+    assert check(defaults)["errors"] == []  # the bin drop uses the bottom camera
+    buoy = next(o for o in objectives(defaults) if o.get("type") == "BUOY")
+    defaults["launch"]["objective_id"] = buoy["id"]
+    errors = check(defaults)["errors"]
+    assert any("front camera device (front_camera) is empty" in e and buoy["id"] in e for e in errors)
+    buoy["camera"] = "bottom"
+    assert check(defaults)["errors"] == []
+    defaults["launch"].update(launch_vision=False, down_camera="")
+    assert check(defaults)["errors"] == []
+
+
 def test_required_cameras_follow_the_mode(defaults):
     launch = dict(defaults["launch"], mode="task", objective_id="marker_bin_drop")
     assert set(config_tools.required_camera_paths(defaults["mission_config"], launch)) == {"bottom"}

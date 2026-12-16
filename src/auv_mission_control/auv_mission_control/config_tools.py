@@ -233,10 +233,32 @@ def validate(mission_config: dict, guidance: dict, launch: dict) -> Dict[str, Li
             errors.append("Single-task mode: choose one of the switched-on objectives")
     if launch.get("use_remote_yolo") and not str(launch.get("inference_host", "")).strip():
         errors.append("Remote YOLO is on but the inference host is empty")
+    settings = {**DEFAULT_LAUNCH, **launch}
+    for name, path in required_camera_paths(mission_config, settings).items():
+        if not path:
+            key = "down_camera" if name == "bottom" else "front_camera"
+            errors.append(
+                f"The {name} camera device ({key}) is empty, but {_camera_users(mission_config, settings, name)} "
+                f"uses the {name} camera: set the device, or set the objective's camera to "
+                f"'{'front' if name == 'bottom' else 'bottom'}'"
+            )
     for key in LAUNCH_ARGS:
         if any(c.isspace() for c in str(launch.get(key, ""))):
             errors.append(f"launch setting {key} must not contain spaces")
     return {"errors": errors, "warnings": warnings}
+
+
+def _camera_users(mission_config: dict, launch: dict, name: str) -> str:
+    """Which objectives (or the octagon check) use this camera, for messages."""
+    objectives = enabled_objectives(mission_config)
+    if launch.get("mode") == "task":
+        objectives = [o for o in objectives if o.get("id") == launch.get("objective_id")]
+    users = [f"'{o.get('id')}'" for o in objectives
+             if o.get("camera", "bottom" if o.get("type") == "BIN_DROP" else "front") == name]
+    octagon_check = planner_section(mission_config).get("mission", {}).get("octagon_check")
+    if octagon_check and launch.get("mode") != "task" and octagon_check.get("camera", "front") == name:
+        users.append("octagon_check")
+    return ", ".join(users) or "the mission"
 
 
 def _arg(value) -> str:
@@ -255,7 +277,8 @@ def launch_command(launch: dict, mission_path: Path, guidance_path: Path) -> Lis
     else:
         cmd = ["ros2", "launch", "auv_mission_planner", "auv_full.launch.py"]
     cmd += [f"mission_config:={mission_path}", f"guidance_config:={guidance_path}", "wait_for_start:=true"]
-    cmd += [f"{key}:={_arg(settings[key])}" for key in LAUNCH_ARGS]
+    # ros2 launch refuses "name:=" with no value; an empty setting keeps the launch file's default
+    cmd += [f"{key}:={_arg(settings[key])}" for key in LAUNCH_ARGS if _arg(settings[key]) != ""]
     return cmd
 
 
