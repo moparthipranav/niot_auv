@@ -6,6 +6,7 @@
 """
 import math
 import threading
+import time
 
 import rclpy
 from geometry_msgs.msg import Quaternion
@@ -15,6 +16,10 @@ from std_msgs.msg import Bool, Float32, Int32, Int32MultiArray
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint
 from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
+
+REOPEN_PERIOD_S = 1.0  # retry interval after the UART fails
+TELEMETRY_TIMEOUT_S = 2.0  # warn when the Pi has been silent this long
+WARN_THROTTLE_S = 2.0
 
 
 def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
@@ -50,12 +55,12 @@ class JetsonPiBridge(Node):
         self._altitude_pub = self.create_publisher(Float32, "/navigation/altitude", 10)
         self._warned_no_dvl_field = False
 
-        import serial
-
-        self._serial = serial.Serial(
-            self._serial_port, self._serial_baud, timeout=0.1, write_timeout=0.5
-        )
+        self._serial = self._open_serial()
         self._serial_write_lock = threading.Lock()
+        self._last_packet_mono = None
+        self._last_odom_mono = None
+        self._started_mono = time.monotonic()
+        self.create_timer(1.0, self._check_telemetry)
         self.create_subscription(MotionSetpoint, "/guidance/setpoint", self._setpoint_cb, 10)
         self.create_subscription(Bool, "/control/enable", self._enable_cb, 10)
         self.create_subscription(Int32, "/gripper/pwm", self._gripper_cb, 10)
@@ -67,12 +72,65 @@ class JetsonPiBridge(Node):
             f"Jetson-Pi UART bridge active: {self._serial_port} at {self._serial_baud} baud"
         )
 
+    def _open_serial(self):
+        import serial
+
+        return serial.Serial(
+            self._serial_port, self._serial_baud, timeout=0.1, write_timeout=0.5
+        )
+
     def _send_packet(self, payload: dict) -> None:
         try:
             with self._serial_write_lock:
                 self._serial.write(encode_packet(payload))
-        except (OSError, ValueError) as exc:
-            self.get_logger().warn(f"UART send to Pi failed: {exc}")
+        except (OSError, ValueError) as exc:  # serial.SerialException is an OSError
+            self.get_logger().warn(
+                f"UART send to Pi failed: {exc}", throttle_duration_sec=WARN_THROTTLE_S
+            )
+
+    def _check_telemetry(self) -> None:
+        """Say why /odometry/filtered is silent, instead of leaving it to guesswork."""
+        now = time.monotonic()
+        if self._last_packet_mono is None:
+            if now - self._started_mono >= TELEMETRY_TIMEOUT_S:
+                self.get_logger().warn(
+                    f"No telemetry received from the Pi on {self._serial_port} yet: check "
+                    "the Pi daemon is running, Pi TX -> Jetson RX wiring, ground and baud",
+                    throttle_duration_sec=10.0,
+                )
+        elif now - self._last_packet_mono >= TELEMETRY_TIMEOUT_S:
+            self.get_logger().warn(
+                f"No telemetry from the Pi for {now - self._last_packet_mono:.1f} s",
+                throttle_duration_sec=WARN_THROTTLE_S,
+            )
+        elif self._last_odom_mono is None or now - self._last_odom_mono >= TELEMETRY_TIMEOUT_S:
+            self.get_logger().warn(
+                "Pi telemetry arrives but has no odometry: see the Pi's [TX->JETSON] line "
+                "for the missing sensor",
+                throttle_duration_sec=WARN_THROTTLE_S,
+            )
+
+    def _reopen_serial(self) -> bool:
+        """Close the failed port and retry until it opens again or the node stops."""
+        with self._serial_write_lock:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+        while not self._stop.wait(REOPEN_PERIOD_S):
+            try:
+                new_serial = self._open_serial()
+            except (OSError, ValueError) as exc:
+                self.get_logger().warn(
+                    f"Reopening {self._serial_port} failed: {exc}",
+                    throttle_duration_sec=WARN_THROTTLE_S,
+                )
+                continue
+            with self._serial_write_lock:
+                self._serial = new_serial
+            self.get_logger().info(f"UART {self._serial_port} reopened")
+            return True
+        return False
 
     def _setpoint_cb(self, msg: MotionSetpoint) -> None:
         self._send_packet({
@@ -102,17 +160,27 @@ class JetsonPiBridge(Node):
         while not self._stop.is_set() and rclpy.ok():
             try:
                 raw = self._serial.read_until(b"\n", MAX_PACKET_BYTES + 1)
-            except OSError:
-                break
+            except (OSError, TypeError, AttributeError) as exc:
+                # TypeError/AttributeError: pyserial reading a port closed under it
+                if self._stop.is_set():
+                    break
+                self.get_logger().error(
+                    f"UART read from Pi failed: {exc}; reopening {self._serial_port}"
+                )
+                if not self._reopen_serial():
+                    break
+                continue
 
             pkt = decode_packet(raw)
             if pkt is None:
                 continue
 
             stamp = self.get_clock().now().to_msg()
+            self._last_packet_mono = time.monotonic()
 
             odom_data = pkt.get("odom")
             if isinstance(odom_data, dict):
+                self._last_odom_mono = self._last_packet_mono
                 odom = Odometry()
                 odom.header.stamp = stamp
                 odom.header.frame_id = "map"
@@ -166,7 +234,7 @@ class JetsonPiBridge(Node):
         self._stop.set()
         try:
             self._serial.close()
-        except OSError:
+        except Exception:
             pass
         self._rx_thread.join(timeout=1.0)
 

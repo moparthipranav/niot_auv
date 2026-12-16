@@ -28,6 +28,7 @@ BAUD = 115200
 BAR30_PERIOD_S = 0.05
 TARE_BAR30_START = True
 SENSOR_TIMEOUT_S = 0.5
+TX_REPORT_PERIOD_S = 1.0  # how often to print what is being sent to the Jetson
 SETPOINT_TIMEOUT_S = 1.5
 DVL_LOST_S = 0.75  # no valid bottom lock for this long: x/y are frozen, so stop surge/sway
 
@@ -171,6 +172,14 @@ class SharedState:
                 return None, None
             return list(vals), t_ns
 
+    def sensor_age_s(self, key: str) -> Optional[float]:
+        """Seconds since the last sample, or None if none has ever arrived."""
+        with self.lock:
+            sample = self.sensors.get(key)
+        if sample is None:
+            return None
+        return (time.monotonic_ns() - sample[0]) / 1e9
+
     def update_command(self, pkt: dict) -> None:
         with self.lock:
             msg_type = pkt.get('type')
@@ -263,9 +272,11 @@ def uart_cmd_listener(uart, state: SharedState, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             raw = uart.read_until(b'\n', MAX_PACKET_BYTES + 1)
-        except OSError as exc:
-            print(f'[UART] Read failed: {exc}', flush=True)
-            stop.set()
+        except (OSError, TypeError, AttributeError) as exc:
+            # TypeError/AttributeError: pyserial reading the port closed at shutdown
+            if not stop.is_set():
+                print(f'[UART] Read failed: {exc}', flush=True)
+                stop.set()
             break
         pkt = decode_packet(raw)
         if pkt is None:
@@ -285,6 +296,74 @@ def uart_cmd_listener(uart, state: SharedState, stop: threading.Event) -> None:
             if g_val != last_grip:
                 print(f'[UART RX] gripper_pwm={g_val} us', flush=True)
                 last_grip = g_val
+
+
+REPORTED_SENSORS = ('INS_ATT', 'INS_IMU', 'DVL', 'BAR30')
+ODOM_REQUIRED = ('INS_ATT', 'BAR30')  # without both, no odometry is sent
+
+
+def sensor_state(age_s: Optional[float]) -> str:
+    if age_s is None:
+        return 'missing'
+    if age_s > SENSOR_TIMEOUT_S:
+        return f'stale {age_s:.2f}s'
+    return f'ok {age_s:.2f}s'
+
+
+def describe_telemetry(telemetry: dict, ages: Optional[Dict[str, Optional[float]]],
+                       sent: int, failed: int, last_error: str = '') -> str:
+    """One line saying what the Pi sends to the Jetson and why odometry is missing.
+
+    ages is None with --fake-odom; otherwise it maps each sensor to the seconds since
+    its last sample (None if it never arrived).
+    """
+    odom = telemetry.get('odom')
+    if odom is not None:
+        odom_str = (f"odom=SENT x={odom['x']:+.2f} y={odom['y']:+.2f} z={odom['z']:.2f} "
+                    f"yaw={math.degrees(odom['yaw']):+.1f}deg")
+    else:
+        reasons = []
+        if ages is not None:
+            for key in ODOM_REQUIRED:
+                state = sensor_state(ages.get(key))
+                if not state.startswith('ok'):
+                    reasons.append(f'{key} {state}')
+        odom_str = 'odom=NOT SENT ({})'.format(', '.join(reasons) or 'yaw not initialised')
+    altitude = telemetry.get('altitude')
+    status = telemetry.get('control_status') or {}
+    parts = [
+        odom_str,
+        'dvl_lock={} alt={}'.format('yes' if telemetry.get('dvl_locked') else 'no',
+                                    'none' if altitude is None else f'{altitude:.2f}'),
+        "status={}{}".format(status.get('status_msg', ''), ' FAULT' if status.get('fault') else ''),
+    ]
+    if ages is None:
+        sensors_str = 'sensors: fake odometry'
+    else:
+        sensors_str = 'sensors: ' + ', '.join(
+            f'{key} {sensor_state(ages.get(key))}' for key in REPORTED_SENSORS)
+    if failed:
+        uart_str = f'uart_tx {sent} sent, {failed} FAILED ({last_error})'
+    else:
+        uart_str = f'uart_tx {sent} sent'
+    return '[TX->JETSON] ' + ' '.join(parts) + ' | ' + sensors_str + ' | ' + uart_str
+
+
+def send_telemetry(uart, telemetry: dict) -> Optional[str]:
+    """Write one telemetry packet; return an error message instead of raising.
+
+    A write timeout or a vanished port must never stop the control loop: the thrusters
+    would keep their last PWM. The packet is dropped and the next one tries again.
+    """
+    try:
+        uart.write(encode_packet(telemetry))
+        return None
+    except (OSError, ValueError) as exc:  # serial.SerialException is an OSError
+        try:
+            uart.reset_output_buffer()  # drop a half-written line
+        except Exception:
+            pass
+        return f'{type(exc).__name__}: {exc}'
 
 
 def apply_deadband_comp(pwm_val: float) -> float:
@@ -380,6 +459,10 @@ def main() -> None:
     capsize_dir = 1
     last_mode = ''
     last_print = 0.0
+    last_tx_report = 0.0
+    tx_sent = 0
+    tx_failed = 0
+    tx_last_error = ''
 
     def reset_controllers() -> None:
         nonlocal depth_int, yaw_int, yaw_active, roll_latched, active_depth_sp
@@ -737,7 +820,23 @@ def main() -> None:
                 },
                 'pwms': current_pwms + [gripper_pwm],
             }
-            uart.write(encode_packet(telemetry))
+            tx_error = send_telemetry(uart, telemetry)
+            if tx_error is None:
+                tx_sent += 1
+            else:
+                if tx_failed == 0:
+                    print(f'[UART] Send to Jetson failed: {tx_error}', flush=True)
+                tx_failed += 1
+                tx_last_error = tx_error
+
+            if (now - last_tx_report) >= TX_REPORT_PERIOD_S:
+                ages = None if args.fake_odom else {
+                    key: state.sensor_age_s(key) for key in REPORTED_SENSORS}
+                print(describe_telemetry(telemetry, ages, tx_sent, tx_failed, tx_last_error),
+                      flush=True)
+                tx_sent = tx_failed = 0
+                tx_last_error = ''
+                last_tx_report = now
 
             if (now - last_print) >= 0.5:
                 if sp is not None:

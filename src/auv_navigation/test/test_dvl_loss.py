@@ -75,7 +75,9 @@ class Pi:
              *extra_args],
             stdout=subprocess.DEVNULL,
         )
-        os.close(slave_fd)
+        # Keep the slave open until close(): if the daemon has not opened it yet,
+        # a pty with no open slave makes reading the master fail with EIO.
+        self.slave_fd = slave_fd
         self.rx_buffer = bytearray()
 
     def set_dvl(self, mode):
@@ -107,6 +109,7 @@ class Pi:
         self.process.terminate()
         self.process.wait(timeout=5.0)
         os.close(self.master_fd)
+        os.close(self.slave_fd)
 
 
 @pytest.fixture
