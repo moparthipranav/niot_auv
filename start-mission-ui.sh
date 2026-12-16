@@ -32,6 +32,12 @@ if ! docker exec "$CONTAINER_NAME" test -x "/ws/install/auv_mission_control/$PAT
     exit 1
 fi
 
+# Ready-made profiles from the repo; a profile you saved under the same name in the UI is kept
+mkdir -p "$SCRIPT_DIR/mission_data/profiles"
+for profile in "$SCRIPT_DIR"/profiles/*.json; do
+    [ -e "$profile" ] && cp -n "$profile" "$SCRIPT_DIR/mission_data/profiles/"
+done
+
 if docker exec "$CONTAINER_NAME" pgrep -f "$PATTERN" >/dev/null 2>&1; then
     echo "Mission control is already running."
 else

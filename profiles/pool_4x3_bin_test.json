@@ -1,0 +1,313 @@
+{
+  "mission_config": {
+    "bt_mission_planner": {
+      "ros__parameters": {
+        "mission": {
+          "total_timeout_sec": 300.0,
+          "tick_rate_hz": 15.0,
+          "odom_state_timeout_sec": 0.5,
+          "vision_state_timeout_sec": 0.5,
+          "dvl_lost_abort_sec": 15.0,
+          "octagon_reserve_speed_mps": 0.35,
+          "octagon_reserve_fixed_sec": 75.0,
+          "default_cruise_depth": 0.6,
+          "surface_depth_m": 0.05,
+          "octagon_waypoint": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.05,
+            "yaw_deg": 0.0
+          }
+        },
+        "arena": {
+          "width_x_m": 3.0,
+          "length_x_m": 4.0,
+          "min_x_m": -0.2,
+          "max_x_m": 3.4,
+          "min_y_m": -1.2,
+          "max_y_m": 1.2,
+          "safe_min_depth_m": 0.2,
+          "safe_max_depth_m": 1.0
+        },
+        "objectives": [
+          {
+            "id": "buoy_approach",
+            "type": "BUOY",
+            "camera": "front",
+            "target_class": "buoy",
+            "waypoint": {
+              "x": 10.0,
+              "y": 5.0,
+              "z": 1.0,
+              "yaw_deg": 0.0
+            },
+            "pos_tolerance_m": 0.45,
+            "yaw_tolerance_deg": 10.0,
+            "timeout_sec": 180.0,
+            "max_retries": 5,
+            "search": {
+              "pattern": "SWEEP",
+              "radius_m": 2.0,
+              "timeout_sec": 90.0
+            },
+            "servo": {
+              "enabled": true,
+              "timeout_sec": 60.0,
+              "hold_duration_sec": 0.0,
+              "pixel_err_tol_px": 25.0
+            },
+            "touch": {
+              "enabled": true,
+              "timeout_sec": 45.0
+            },
+            "payload": {
+              "required": false,
+              "action_type": "NONE"
+            },
+            "enabled": false
+          },
+          {
+            "id": "gate_pass",
+            "type": "GATE",
+            "camera": "front",
+            "target_class": "gate",
+            "waypoint": {
+              "x": 15.0,
+              "y": 10.0,
+              "z": 1.0,
+              "yaw_deg": 0.0
+            },
+            "pos_tolerance_m": 0.5,
+            "yaw_tolerance_deg": 10.0,
+            "timeout_sec": 180.0,
+            "max_retries": 5,
+            "search": {
+              "pattern": "SWEEP",
+              "radius_m": 2.5,
+              "timeout_sec": 90.0
+            },
+            "servo": {
+              "enabled": true,
+              "timeout_sec": 60.0,
+              "hold_duration_sec": 1.0,
+              "pixel_err_tol_px": 20.0
+            },
+            "gate_pass": {
+              "clearance_dist_m": 1.8,
+              "pass_surge_mps": 0.45,
+              "pass_timeout_sec": 15.0
+            },
+            "payload": {
+              "required": false,
+              "action_type": "NONE"
+            },
+            "enabled": false
+          },
+          {
+            "id": "marker_bin_drop",
+            "type": "BIN_DROP",
+            "camera": "bottom",
+            "target_class": "bin",
+            "marker_class": "target_marker",
+            "waypoint": {
+              "x": 1.7,
+              "y": 0.0,
+              "z": 0.6,
+              "yaw_deg": 0.0
+            },
+            "pos_tolerance_m": 0.3,
+            "yaw_tolerance_deg": 8.0,
+            "timeout_sec": 200.0,
+            "max_retries": 5,
+            "search": {
+              "pattern": "LAWNMOWER",
+              "radius_m": 0.8,
+              "timeout_sec": 90.0
+            },
+            "servo": {
+              "enabled": true,
+              "timeout_sec": 60.0,
+              "hold_duration_sec": 1.0,
+              "pixel_err_tol_px": 20.0
+            },
+            "payload": {
+              "required": true,
+              "action_type": "DROP_MARKER",
+              "hold_timeout_sec": 10.0
+            },
+            "enabled": true
+          },
+          {
+            "id": "torpedo_target",
+            "type": "TORPEDO",
+            "camera": "front",
+            "target_class": "torpedo_target",
+            "waypoint": {
+              "x": 13.0,
+              "y": 18.0,
+              "z": 1.0,
+              "yaw_deg": 30.0
+            },
+            "pos_tolerance_m": 0.35,
+            "yaw_tolerance_deg": 6.0,
+            "timeout_sec": 240.0,
+            "max_retries": 5,
+            "search": {
+              "pattern": "SWEEP",
+              "radius_m": 2.0,
+              "timeout_sec": 120.0
+            },
+            "servo": {
+              "enabled": true,
+              "timeout_sec": 60.0,
+              "hold_duration_sec": 1.0,
+              "pixel_err_tol_px": 18.0
+            },
+            "shot": {
+              "enabled": true,
+              "aim_class": "heart",
+              "timeout_sec": 60.0,
+              "hold_duration_sec": 1.0
+            },
+            "payload": {
+              "required": true,
+              "action_type": "FIRE_TORPEDO",
+              "hold_timeout_sec": 10.0
+            },
+            "enabled": false
+          }
+        ]
+      }
+    },
+    "guidance_servo_server": {
+      "ros__parameters": {
+        "loop_rate_hz": 30.0,
+        "vision_coast_timeout_sec": 0.5,
+        "min_detection_confidence": 0.55,
+        "velocity_limits": {
+          "max_surge_mps": 0.8,
+          "max_sway_mps": 0.4,
+          "max_yaw_rate_dps": 25.0,
+          "max_vertical_speed_mps": 0.25
+        },
+        "servo_gains": {
+          "kp_yaw_from_u": 0.04,
+          "kp_sway_from_u": 0.0015,
+          "kp_surge_from_area_err": 0.0002,
+          "desired_target_area_px": 18000.0
+        }
+      }
+    }
+  },
+  "guidance": {
+    "guidance_servo_server": {
+      "ros__parameters": {
+        "loop_rate_hz": 30.0,
+        "vision_coast_timeout_sec": 0.5,
+        "target_lost_timeout_sec": 3.0,
+        "min_detection_confidence": 0.55,
+        "default_cruise_depth_m": 0.6,
+        "servo_hold_duration_sec": 0.8,
+        "gate_clearance_dist_m": 1.8,
+        "gate_pass_surge_mps": 0.45,
+        "gate_pass_timeout_sec": 8.0,
+        "velocity_limits": {
+          "max_surge_mps": 0.3,
+          "max_sway_mps": 0.2,
+          "max_yaw_rate_dps": 20.0,
+          "max_vertical_speed_mps": 0.15
+        },
+        "servo_gains": {
+          "kp_yaw_from_u": 0.002,
+          "yaw_sign": -1.0,
+          "yaw_lookahead_sec": 0.35,
+          "kp_sway_from_u": 0.0015,
+          "sway_sign": 1.0,
+          "pixel_deadband_px": 8.0,
+          "kp_surge_from_area_err": 0.0002,
+          "kp_surge_from_v": 0.002,
+          "kp_z_from_v": 0.0015,
+          "desired_target_area_px": 18000.0,
+          "desired_area_buoy_px": 18000.0,
+          "desired_area_gate_px": 35000.0,
+          "desired_area_torpedo_px": 16000.0,
+          "desired_area_bin_px": 22000.0
+        },
+        "camera": {
+          "front_focal_px": 620.5,
+          "bottom_focal_px": 620.5
+        },
+        "touch": {
+          "approach_speed_mps": 0.25,
+          "contact_speed_mps": 0.15,
+          "slow_within_m": 0.8,
+          "contact_window_m": 0.4,
+          "push_through_m": 0.3,
+          "max_offset_m": 0.15,
+          "blind_within_m": 0.8,
+          "max_travel_m": 2.5,
+          "max_depth_change_m": 0.6,
+          "nose_ahead_of_camera_m": 0.0,
+          "back_off_m": 0.6,
+          "back_off_speed_mps": 0.2
+        },
+        "drop": {
+          "tol_m": 0.08,
+          "max_speed_mps": 0.06,
+          "max_tilt_deg": 5.0,
+          "dropper_forward_m": 0.0,
+          "dropper_right_m": 0.0,
+          "camera_above_dvl_m": 0.0,
+          "target_height_m": 0.0
+        },
+        "shot": {
+          "range_m": 1.5,
+          "range_tol_m": 0.25,
+          "side_tol_m": 0.06,
+          "height_tol_m": 0.06,
+          "angle_tol_deg": 8.0,
+          "max_speed_mps": 0.06,
+          "align_speed_mps": 0.2,
+          "max_depth_change_m": 0.6,
+          "launcher_right_m": 0.0,
+          "launcher_below_m": 0.0
+        },
+        "bar": {
+          "clearance_m": 0.45,
+          "min_depth_m": 0.3,
+          "past_bar_m": 1.0,
+          "max_tilt_deg": 3.0
+        }
+      }
+    },
+    "object_detector": {
+      "ros__parameters": {
+        "real_buoy_width": 0.2,
+        "real_gate_width": 0.0,
+        "real_torpedo_width": 0.0,
+        "real_heart_width": 0.0,
+        "real_octagon_width": 0.0
+      }
+    }
+  },
+  "launch": {
+    "mode": "task",
+    "objective_id": "marker_bin_drop",
+    "skip_transit": false,
+    "serial_port": "/dev/ttyUSB0",
+    "serial_baud": "460800",
+    "use_remote_yolo": true,
+    "inference_host": "192.168.20.2",
+    "inference_port": "8765",
+    "launch_yolo": false,
+    "yolo_model_path": "best.pt",
+    "launch_vision": true,
+    "front_camera": "",
+    "down_camera": "/dev/auv_down_camera",
+    "bin_class": "0",
+    "target_marker_class": "1",
+    "record_bag": false,
+    "auto_stop_after_sec": 60.0
+  },
+  "saved_at": 1797417798.5008962
+}
