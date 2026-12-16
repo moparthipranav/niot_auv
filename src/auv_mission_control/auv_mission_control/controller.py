@@ -195,6 +195,8 @@ class MissionController:
                 "notes": str(payload.get("notes", ""))[:2000],
                 "launch": launch,
                 "arena": config_tools.arena_bounds(mission),
+                # Not in the planner's file; kept so Results can draw the pool
+                "pool_layout": config_tools.planner_section(mission).get("pool_layout"),
                 "command": cmd,
                 "warnings": result["warnings"],
                 "start_command_at": None,
@@ -603,7 +605,10 @@ class MissionController:
     def run_config(self, run_id: str) -> dict:
         path = self._run_path(run_id)
         meta = json.loads((path / "run.json").read_text())
-        return {"mission_config": config_tools.load_yaml(path / "mission_config.yaml"),
+        mission = config_tools.load_yaml(path / "mission_config.yaml")
+        if meta.get("pool_layout") and isinstance(mission.get("bt_mission_planner", {}).get("ros__parameters"), dict):
+            mission["bt_mission_planner"]["ros__parameters"]["pool_layout"] = meta["pool_layout"]
+        return {"mission_config": mission,
                 "guidance": config_tools.load_yaml(path / "guidance_params.yaml"),
                 "launch": meta.get("launch", {})}
 

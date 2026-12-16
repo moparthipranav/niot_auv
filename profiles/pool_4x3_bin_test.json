@@ -10,7 +10,7 @@
           "dvl_lost_abort_sec": 15.0,
           "octagon_reserve_speed_mps": 0.35,
           "octagon_reserve_fixed_sec": 75.0,
-          "default_cruise_depth": 0.6,
+          "default_cruise_depth": 0.5,
           "surface_depth_m": 0.05,
           "octagon_waypoint": {
             "x": 0.0,
@@ -27,7 +27,7 @@
           "min_y_m": -1.2,
           "max_y_m": 1.2,
           "safe_min_depth_m": 0.2,
-          "safe_max_depth_m": 1.0
+          "safe_max_depth_m": 0.75
         },
         "objectives": [
           {
@@ -112,7 +112,7 @@
             "waypoint": {
               "x": 1.7,
               "y": 0.0,
-              "z": 0.6,
+              "z": 0.5,
               "yaw_deg": 0.0
             },
             "pos_tolerance_m": 0.3,
@@ -213,7 +213,7 @@
         "vision_coast_timeout_sec": 0.5,
         "target_lost_timeout_sec": 3.0,
         "min_detection_confidence": 0.55,
-        "default_cruise_depth_m": 0.6,
+        "default_cruise_depth_m": 0.5,
         "servo_hold_duration_sec": 0.8,
         "gate_clearance_dist_m": 1.8,
         "gate_pass_surge_mps": 0.45,

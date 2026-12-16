@@ -160,6 +160,17 @@ def test_run_files_keep_ros_parameter_types(setup):
     assert isinstance(guidance["guidance_servo_server"]["ros__parameters"]["loop_rate_hz"], float)
 
 
+def test_run_keeps_the_pool_layout_for_results(setup):
+    controller, _, _ = setup
+    cfg = controller.defaults()
+    layout = {"length_ahead_m": 4.0, "width_across_m": 3.0, "start_position": "middle of an edge"}
+    config_tools.planner_section(cfg["mission_config"])["pool_layout"] = layout
+    meta = controller.launch(cfg)
+    written = config_tools.load_yaml(controller.runs_dir / meta["run_id"] / "mission_config.yaml")
+    assert "pool_layout" not in config_tools.planner_section(written)  # the planner never sees it
+    assert config_tools.planner_section(controller.run_config(meta["run_id"])["mission_config"])["pool_layout"] == layout
+
+
 def test_cancelled_countdown_sends_no_start(setup):
     controller, node, _ = setup
     controller.launch(controller.defaults())
