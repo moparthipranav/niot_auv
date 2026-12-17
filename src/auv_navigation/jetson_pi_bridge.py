@@ -5,6 +5,7 @@
   /odometry/filtered, /control/status, /navigation/dvl_locked, /navigation/altitude, and /thrusters/pwm on Jetson.
 """
 import math
+import signal
 import threading
 import time
 
@@ -241,14 +242,21 @@ class JetsonPiBridge(Node):
         # Leave the Pi safe before the link goes quiet: control off and the gripper closed.
         # Otherwise a run stopped mid-drop leaves the gripper open (1900 us) while the Pi
         # stays enabled, and the thrusters run on the last command until the setpoint timeout.
-        self._send_packet({"type": "gripper", "pwm": GRIPPER_NEUTRAL_PWM})
-        self._send_packet({"type": "enable", "enabled": False})
-        self._stop.set()
+        # A second Ctrl+C must not cut this short.
+        main = threading.current_thread() is threading.main_thread()
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if main else None
         try:
-            self._serial.close()
-        except Exception:
-            pass
-        self._rx_thread.join(timeout=1.0)
+            self._send_packet({"type": "gripper", "pwm": GRIPPER_NEUTRAL_PWM})
+            self._send_packet({"type": "enable", "enabled": False})
+            self._stop.set()
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._rx_thread.join(timeout=1.0)
+        finally:
+            if main:
+                signal.signal(signal.SIGINT, previous)
 
 
 def main(args=None) -> None:

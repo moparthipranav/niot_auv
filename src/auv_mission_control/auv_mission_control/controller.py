@@ -387,7 +387,13 @@ class MissionController:
                 for sig, wait in ((signal.SIGINT, STOP_WAIT_SEC[0]), (signal.SIGTERM, STOP_WAIT_SEC[1]),
                                   (signal.SIGKILL, 5.0)):
                     try:
-                        os.killpg(proc.pid, sig)
+                        if sig == signal.SIGINT:
+                            # Only to ros2 launch: it passes Ctrl+C on to each node. Sent to the whole
+                            # group, every node got it twice and the second one broke its clean-up
+                            # (including the bridge telling the Pi to close the gripper and disable).
+                            os.kill(proc.pid, sig)
+                        else:
+                            os.killpg(proc.pid, sig)
                     except (ProcessLookupError, PermissionError):
                         break
                     try:

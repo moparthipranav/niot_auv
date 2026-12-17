@@ -380,3 +380,41 @@ def test_run_files_are_streamed_with_ranges(setup):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# Stands in for `ros2 launch` with one node: launch passes Ctrl+C on to the node, as the real one does
+LAUNCH_WITH_NODE = """
+import signal, subprocess, sys, time
+node = subprocess.Popen([sys.executable, '-c', '''
+import signal, sys, time
+def interrupted(*a):
+    open(sys.argv[1], 'a').write('INT\\\\n')
+signal.signal(signal.SIGINT, interrupted)
+while True:
+    time.sleep(0.05)
+''', sys.argv[1]])
+def stop(*a):
+    time.sleep(0.3)  # the real launch takes a moment before passing Ctrl+C on
+    node.send_signal(signal.SIGINT)
+    time.sleep(0.5)  # the node cleans up; a second Ctrl+C would arrive now
+    node.kill()
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+while True:
+    time.sleep(0.05)
+"""
+
+
+def test_stop_sends_ctrl_c_to_each_node_only_once(tmp_path):
+    received = tmp_path / "node_signals"
+
+    def popen(cmd, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", LAUNCH_WITH_NODE, str(received)], **kwargs)
+
+    controller = MissionController(FakeNode(), tmp_path / "data", lambda: config_tools.load_defaults(PATHS),
+                                   popen=popen, reachable=lambda host, port: None)
+    controller.launch(controller.defaults())
+    time.sleep(1.0)  # both processes running
+    controller.stop()
+    wait_for(lambda: not controller.running(), timeout=30)
+    assert received.read_text().split() == ["INT"]
