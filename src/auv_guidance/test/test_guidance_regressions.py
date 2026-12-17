@@ -227,23 +227,41 @@ def test_gate_timer_pauses_during_dvl_loss(harness):
 
 def test_bin_alignment_in_metres_when_altitude_is_known(harness):
     cfg = harness.server._terminal_cfg["drop"]
-    cfg["dropper_forward_m"] = 0.10
+    cfg["dropper_forward_m"] = 0.15
+    cfg["target_height_m"] = 0.0
     harness.altitude = 1.0
     wait_for(lambda: harness.server._current_altitude() is not None)
-    # Centred under the camera, so the 10 cm dropper offset still has to be corrected (backwards)
+    # Centred under the camera, so the 15 cm dropper offset still has to be corrected (backwards)
     harness.detection = make_detection("target_marker")
     result = harness.start_servo(timeout_sec=10.0)
     wait_for(lambda: harness.setpoints[-1].mode == "VISUAL_SERVO" and harness.setpoints[-1].vx_des < -0.05)
     time.sleep(0.6)
     assert not result.done()
-    # Under the dropper (10 cm ahead = 62 px up), but still moving
+    # Under the dropper (15 cm ahead = 93 px up), but still moving
     harness.vx = 0.2
-    harness.detection = make_detection("target_marker", err_v=-62.0)
+    harness.detection = make_detection("target_marker", err_v=-93.0)
     time.sleep(0.8)
     assert not result.done()
     harness.vx = 0.0
     wait_for(result.done)
     assert result.result().result.outcome_code == "REACHED"
+
+
+def test_bin_alignment_speed_follows_the_drop_settings(harness):
+    cfg = harness.server._terminal_cfg["drop"]
+    assert (cfg["align_gain"], cfg["align_speed_mps"]) == (0.5, 0.15)
+    cfg["target_height_m"] = 0.0
+    harness.altitude = 1.0
+    wait_for(lambda: harness.server._current_altitude() is not None)
+    # 200 px below the centre at 1 m: about 0.32 m behind, so 0.5 x 0.32 is limited to 0.15 m/s
+    harness.detection = make_detection("target_marker", err_v=200.0)
+    harness.start_servo(timeout_sec=5.0)
+    wait_for(lambda: harness.setpoints[-1].mode == "VISUAL_SERVO" and harness.setpoints[-1].vx_des < -0.1)
+    assert harness.setpoints[-1].vx_des == pytest.approx(-0.15)
+    # 10 cm behind: 0.5 m/s per metre gives 0.05 m/s
+    harness.detection = make_detection("target_marker", err_v=62.05)
+    wait_for(lambda: harness.setpoints[-1].vx_des > -0.1)
+    assert harness.setpoints[-1].vx_des == pytest.approx(-0.05, abs=0.002)
 
 
 def test_bin_alignment_falls_back_to_pixels_without_altitude(harness):

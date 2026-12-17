@@ -251,11 +251,19 @@ def validate(mission_config: dict, guidance: dict, launch: dict) -> Dict[str, Li
                 f"total_timeout_sec ({total:.0f} s): the last objectives may be skipped for time"
             )
 
-    limits = (guidance or {}).get("guidance_servo_server", {}).get("ros__parameters", {}).get("velocity_limits", {})
+    guidance_params = (guidance or {}).get("guidance_servo_server", {}).get("ros__parameters", {}) or {}
+    limits = guidance_params.get("velocity_limits", {})
     for key, value in (limits or {}).items():
         number = _number(value)
         if number is None or number <= 0:
             errors.append(f"guidance velocity_limits.{key} must be a positive number")
+
+    # "Slow enough to drop/fire" checks: a typo such as 21.06 turns the check off
+    for group in ("drop", "shot"):
+        if "max_speed_mps" in (guidance_params.get(group) or {}):
+            number = _number(guidance_params[group]["max_speed_mps"])
+            if number is None or not 0.0 < number <= 0.3:
+                errors.append(f"guidance {group}.max_speed_mps must be between 0 and 0.3 m/s")
 
     mode = launch.get("mode", "full")
     if mode not in MODES:

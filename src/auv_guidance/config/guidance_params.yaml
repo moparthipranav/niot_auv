@@ -1,7 +1,7 @@
 guidance_servo_server:
   ros__parameters:
     loop_rate_hz: 30.0
-    vision_coast_timeout_sec: 0.5
+    vision_coast_timeout_sec: 0.3       # keep steering on a missed detection this long, then hold still
     target_lost_timeout_sec: 3.0
     min_detection_confidence: 0.55
     default_cruise_depth_m: 1.0
@@ -18,11 +18,11 @@ guidance_servo_server:
       kp_yaw_from_u: 0.002
       yaw_sign: -1.0
       yaw_lookahead_sec: 0.35
-      kp_sway_from_u: 0.0015
+      kp_sway_from_u: 0.0011
       sway_sign: 1.0
       pixel_deadband_px: 8.0
       kp_surge_from_area_err: 0.0002
-      kp_surge_from_v: 0.002
+      kp_surge_from_v: 0.0015
       kp_z_from_v: 0.0015
       desired_target_area_px: 18000.0
       desired_area_buoy_px: 18000.0
@@ -52,13 +52,15 @@ guidance_servo_server:
       back_off_speed_mps: 0.2
 
     drop: # marker into bin; used only while the Pi reports height above the floor
-      tol_m: 0.08
-      max_speed_mps: 0.06
+      tol_m: 0.10                   # the dropper must be this close to the target (m)
+      max_speed_mps: 0.08           # and the vehicle this slow (m/s), above DVL speed noise
       max_tilt_deg: 5.0
       dropper_forward_m: 0.0        # MEASURE: dropper position from the downward camera, + forward
       dropper_right_m: 0.0          # MEASURE: + right
       camera_above_dvl_m: 0.0       # MEASURE: downward camera lens above the DVL face
-      target_height_m: 0.0          # MEASURE: height of the marker/bin target above the floor
+      target_height_m: 0.10         # height of the marker/bin target above the floor
+      align_gain: 0.5               # speed (m/s) per metre of error while aligning over the target
+      align_speed_mps: 0.15         # fastest alignment speed
 
     shot: # torpedo
       range_m: 1.5                  # the whole board must fit in the image at this range

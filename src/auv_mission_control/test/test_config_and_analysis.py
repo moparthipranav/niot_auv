@@ -29,6 +29,13 @@ def test_installed_config_has_no_errors(defaults):
     assert check(defaults)["errors"] == []
 
 
+@pytest.mark.parametrize("speed", [21.06, 0.0, -0.1, "fast"])
+def test_drop_speed_typo_is_an_error(defaults, speed):
+    cfg = copy.deepcopy(defaults)
+    cfg["guidance"]["guidance_servo_server"]["ros__parameters"]["drop"]["max_speed_mps"] = speed
+    assert "guidance drop.max_speed_mps must be between 0 and 0.3 m/s" in check(cfg)["errors"]
+
+
 def test_waypoint_outside_arena_and_too_deep_are_errors(defaults):
     objectives(defaults)[0]["waypoint"]["x"] = 40.0
     objectives(defaults)[1]["waypoint"]["z"] = 9.0

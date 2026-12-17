@@ -58,6 +58,8 @@ TERMINAL_DEFAULTS = {
         "dropper_right_m": 0.0,
         "camera_above_dvl_m": 0.0,
         "target_height_m": 0.0,
+        "align_gain": 0.5,
+        "align_speed_mps": 0.15,
     },
     "bar": {
         "clearance_m": 0.0,  # 0 = keep the waypoint's depth
@@ -362,15 +364,16 @@ class GuidanceServoServer(Node):
         self, det: TargetDetection, z_des: float, yaw_cur: float, surge_scale: float = 1.0,
         z_cur: Optional[float] = None,
     ) -> Tuple[float, float, float, float, float]:
-        err_u = float(det.err_u_px)
-        err_v = float(det.err_v_px)
+        err_u = float(det.err_u_px) # This gives the horizontal offset
+        err_v = float(det.err_v_px) # this gives the vertical offset
+        # If the detected errors are less than the pixel deadband, we ignore them
         if abs(err_u) <= self._pixel_deadband_px:
             err_u = 0.0
         if abs(err_v) <= self._pixel_deadband_px:
             err_v = 0.0
 
         area = max(float(det.area_px), 1.0)
-        desired_area = self._desired_area_for_class(det.class_name)
+        desired_area = self._desired_area_for_class(det.class_name) # I did not understand why we need areas
         area_err = desired_area - area
 
         if det.class_name in ("bin", "target_marker"):
@@ -404,9 +407,10 @@ class GuidanceServoServer(Node):
 
     def _execute_cb(self, goal_handle) -> ExecuteGuidance.Result:
         goal = goal_handle.request
-        mode = goal.mode
-        target_pose: PoseStamped = goal.target_pose
-        tx = float(target_pose.pose.position.x)
+        mode = goal.mode # Predefined goal modes
+        target_pose: PoseStamped = goal.target_pose # mission planner is giving this 
+        # target positions
+        tx = float(target_pose.pose.position.x) 
         ty = float(target_pose.pose.position.y)
         tz = float(target_pose.pose.position.z) if target_pose.pose.position.z > 0.0 else self._default_depth
         tyaw = _yaw_from_quaternion(target_pose.pose.orientation)
@@ -775,8 +779,10 @@ class GuidanceServoServer(Node):
                         )
                         if metres is not None:
                             # Height above the floor is known: steer the dropper, not the camera, in metres
-                            vx = _clamp(0.8 * metres[0], -0.25, 0.25)
-                            vy = self._servo_sway_sign * _clamp(0.8 * metres[1], -0.25, 0.25)
+                            drop_cfg = self._terminal_cfg["drop"]
+                            gain, limit = drop_cfg["align_gain"], drop_cfg["align_speed_mps"]
+                            vx = _clamp(gain * metres[0], -limit, limit)
+                            vy = self._servo_sway_sign * _clamp(gain * metres[1], -limit, limit)
                         self._publish_setpoint(mode, vx=vx, vy=vy, z_des=z_cmd, yaw_des=yaw_des, yaw_rate_des=yaw_rate)
 
                         if metres is not None:
