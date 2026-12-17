@@ -15,7 +15,7 @@ from rclpy.node import Node
 from auv_interfaces.action import ExecuteGuidance
 from auv_interfaces.msg import MotionSetpoint, TargetDetection, TargetDetectionArray
 from terminal_guidance import (
-    AlignShot, BarHeight, LookAround, Sighting, State, TouchTarget, drop_error,
+    AlignShot, BarHeight, HoldPosition, LookAround, Sighting, State, TouchTarget, drop_error,
 )
 
 DOWNWARD_CLASSES = ("bin", "target_marker")
@@ -247,6 +247,7 @@ class GuidanceServoServer(Node):
             "TOUCH_TARGET",
             "ALIGN_SHOT",
             "LOOK_AROUND",
+            "HOLD_POSITION",
         }
         if goal_request.mode not in valid_modes:
             self.get_logger().warn(f"Rejected unknown guidance mode: {goal_request.mode}")
@@ -495,6 +496,10 @@ class GuidanceServoServer(Node):
             )
         elif mode == "LOOK_AROUND":
             terminal = LookAround(tz, servo_hold_sec)
+        elif mode == "HOLD_POSITION":  # e.g. stay over the bin while the dropper is open
+            drop_cfg = self._terminal_cfg["drop"]
+            terminal = HoldPosition(tx, ty, tz, tyaw, servo_hold_sec,
+                                    drop_cfg["align_gain"], drop_cfg["align_speed_mps"])
 
         rate = self.create_rate(max(self._loop_rate, 1.0))
         self._goal_active = True

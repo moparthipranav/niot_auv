@@ -94,8 +94,10 @@ class PayloadActionServer(Node):
         goal = goal_handle.request
         action_type = goal.action_type
         hold_timeout = float(goal.hold_timeout_sec) if goal.hold_timeout_sec > 0.0 else 5.0
+        open_sec = float(getattr(goal, "open_sec", 0.0))
+        pulse_sec = open_sec if open_sec > 0.0 else self._pulse_sec
 
-        self.get_logger().info(f"Executing payload action {action_type}.")
+        self.get_logger().info(f"Executing payload action {action_type} (open {pulse_sec:.1f} s).")
         target_pwm = self._drop_pwm if action_type == "DROP_MARKER" else self._fire_pwm
         start_mono = time.monotonic()
         actuate_sent = False
@@ -117,7 +119,7 @@ class PayloadActionServer(Node):
                 now = time.monotonic()
                 elapsed = now - start_mono
 
-                if elapsed > hold_timeout:
+                if not actuate_sent and elapsed > hold_timeout:  # waiting to actuate; once open, finish
                     self.get_logger().error(
                         f"Payload action {action_type} timed out after {elapsed:.1f}s "
                         f"(control_enabled={self._control_enabled}, "
@@ -170,7 +172,7 @@ class PayloadActionServer(Node):
                     fb.phase = "ACTUATING"
                     fb.elapsed_sec = float(elapsed)
                     goal_handle.publish_feedback(fb)
-                elif actuate_sent_mono is not None and (now - actuate_sent_mono) < self._pulse_sec:
+                elif actuate_sent_mono is not None and (now - actuate_sent_mono) < pulse_sec:
                     self._publish_gripper_pwm(target_pwm)  # repeat: UDP packets can be lost
                     if not confirmed and self._reported_gripper_pwm == target_pwm:
                         confirmed = True

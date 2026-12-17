@@ -17,6 +17,7 @@ from auv_interfaces.msg import ControlStatus, TargetDetectionArray
 from ..cameras import camera_for
 from .pytrees_mission_actions import (
     make_final_stage_leaf,
+    make_hold_position_leaf,
     make_payload_leaf,
     make_pass_gate_leaf,
     make_path_follow_leaf,
@@ -659,7 +660,23 @@ class BTPyTreesPlannerNode(Node):
                 obj_seq.add_children([transit, retry_bin, retry_act])
 
             if payload_required:
-                obj_seq.add_child(payload)
+                # Open the dropper and keep it open for open_sec while holding position over the bin;
+                # then it closes and the objective ends (task mode surfaces next)
+                open_sec = float(obj.get("payload", {}).get("open_sec", 10.0))
+                drop = make_payload_leaf(self, self._bb, self._set_stage(obj, f"{obj_id}:DROP_HOLD"))
+                hold = py_trees.decorators.FailureIsSuccess(
+                    name=f"{obj_id}_HoldIfPossible",
+                    child=make_hold_position_leaf(
+                        self, self._bb, self._set_stage(obj, f"{obj_id}:DROP_HOLD"),
+                        open_sec + 5.0, "HoldOverBin",
+                    ),
+                )
+                drop_and_hold = py_trees.composites.Parallel(
+                    name=f"{obj_id}_DropAndHold",
+                    policy=py_trees.common.ParallelPolicy.SuccessOnSelected(children=[drop]),
+                    children=[drop, hold],
+                )
+                obj_seq.add_child(drop_and_hold)
 
             timeout_node = py_trees.decorators.Timeout(
                 name=f"{obj_id}_Timeout",

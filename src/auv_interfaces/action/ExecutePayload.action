@@ -1,6 +1,7 @@
 # Goal
 string action_type
-float32 hold_timeout_sec
+float32 hold_timeout_sec   # longest wait for control and payload arming before actuating
+float32 open_sec           # keep the gripper at the action's PWM this long; 0 = actuate_pulse_sec
 ---
 # Result
 bool success

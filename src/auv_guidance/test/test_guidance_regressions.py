@@ -393,3 +393,14 @@ def test_transit_sends_the_target_depth_not_one_near_the_measured_depth(harness)
     # The full 0.45 m error reaches the Pi, so its depth controller pulls the vehicle back up
     assert all(s.z_des == pytest.approx(0.2) for s in transit)
     harness.client._cancel_goal_async(accepted.result())
+
+
+def test_hold_position_goal_holds_then_reports_reached(harness):
+    harness.x = 0.2  # 20 cm past the point to hold
+    wait_for(lambda: abs(harness.server._get_current_pose()[0] - 0.2) < 1e-6)
+    result = harness.start_goal(mode="HOLD_POSITION", timeout_sec=5.0, hold_duration_sec=0.8)
+    wait_for(lambda: harness.setpoints and harness.setpoints[-1].mode == "HOLD_POSITION")
+    assert harness.setpoints[-1].vx_des == pytest.approx(-0.1, abs=0.01)  # back towards the point
+    assert not result.done()
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED"

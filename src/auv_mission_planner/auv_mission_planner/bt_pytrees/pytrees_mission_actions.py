@@ -146,12 +146,34 @@ def make_payload_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
         goal = ExecutePayload.Goal()
         goal.action_type = str(p_cfg.get("action_type", "NONE"))
         goal.hold_timeout_sec = float(p_cfg.get("hold_timeout_sec", 5.0))
+        goal.open_sec = float(p_cfg.get("open_sec", 0.0))
         return goal
 
     def handle_result(result_msg) -> Status:
         return Status.SUCCESS if result_msg.success else Status.FAILURE
 
     return RosActionLeaf("ExecutePayload", node, "/payload/execute", ExecutePayload, bb, build_goal, handle_result, pre_tick_fn)
+
+def make_hold_position_leaf(node: Node, bb: dict, pre_tick_fn, hold_sec: float, name: str) -> RosActionLeaf:
+    """Stay where the vehicle is now (x, y, heading) at the objective's depth for hold_sec."""
+    def build_goal(b: dict) -> ExecuteGuidance.Goal:
+        obj = b["current_objective"]
+        odom = b.get("latest_odom")
+        if odom is not None:
+            p = odom.pose.pose.position
+            q = odom.pose.pose.orientation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            here = {"x": float(p.x), "y": float(p.y), "z": obj["waypoint"]["z"], "yaw_deg": math.degrees(yaw)}
+        else:
+            here = obj["waypoint"]
+        goal = ExecuteGuidance.Goal()
+        goal.mode = "HOLD_POSITION"
+        goal.target_pose = _make_pose_stamped(node, here)
+        goal.hold_duration_sec = float(hold_sec)
+        goal.timeout_sec = float(hold_sec) + 10.0
+        return goal
+
+    return RosActionLeaf(name, node, "/guidance/execute", ExecuteGuidance, bb, build_goal, _guidance_result, pre_tick_fn)
 
 def make_pass_gate_leaf(node: Node, bb: dict, pre_tick_fn=None) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:

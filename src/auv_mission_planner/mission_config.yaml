@@ -112,7 +112,8 @@ bt_mission_planner:
        payload:
         required: true
         action_type: "DROP_MARKER"
-        hold_timeout_sec: 10.0
+        hold_timeout_sec: 10.0  # longest wait for control and payload arming before opening
+        open_sec: 10.0          # keep the dropper open and hold position this long, then close it
 
      - id: "torpedo_target"
        type: "TORPEDO"

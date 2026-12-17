@@ -264,6 +264,35 @@ class AlignShot:
             self._yaw_measured = True
 
 
+class HoldPosition:
+    """Stay on a point (e.g. over the bin after the drop) for hold_sec, then REACHED.
+
+    World x/y as the Pi reports them (DVL convention: +y is to the right of +x, yaw clockwise),
+    so the error is turned into forward and right for vx/vy.
+    """
+
+    def __init__(self, x: float, y: float, z: float, yaw: float, hold_sec: float,
+                 gain: float = 0.5, top_speed: float = 0.15) -> None:
+        self._x, self._y, self._z, self._yaw = x, y, z, yaw
+        self._hold_sec = hold_sec
+        self._gain = gain
+        self._top = top_speed
+        self._start: Optional[float] = None
+
+    def step(self, state: State, sighting: Optional[Sighting]) -> Step:
+        if self._start is None:
+            self._start = state.now
+        dx, dy = self._x - state.x, self._y - state.y
+        forward = math.cos(state.yaw) * dx + math.sin(state.yaw) * dy
+        right = -math.sin(state.yaw) * dx + math.cos(state.yaw) * dy
+        done = state.now - self._start >= self._hold_sec
+        return Step(
+            vx=clamp(self._gain * forward, -self._top, self._top),
+            vy=clamp(self._gain * right, -self._top, self._top),
+            z=self._z, yaw=self._yaw, outcome="REACHED" if done else "", error=math.hypot(dx, dy),
+        )
+
+
 class LookAround:
     """Turn once on the spot; stop and watch as soon as the target is seen."""
 

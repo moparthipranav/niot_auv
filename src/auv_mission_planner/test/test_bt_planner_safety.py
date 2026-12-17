@@ -13,7 +13,7 @@ from rclpy.executors import MultiThreadedExecutor
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, String
 
-from auv_interfaces.action import ExecuteGuidance
+from auv_interfaces.action import ExecuteGuidance, ExecutePayload
 from auv_interfaces.msg import ControlStatus, TargetDetection, TargetDetectionArray
 from auv_mission_planner.bt_pytrees.bt_mission_planner_pytrees import BTPyTreesPlannerNode
 
@@ -58,6 +58,12 @@ class World:
             goal_callback=self._accept, cancel_callback=lambda _: CancelResponse.ACCEPT,
             callback_group=group,
         )
+        self.payload_goals = []  # (time received, goal)
+        self.payload_done_mono = None
+        self.payload_server = ActionServer(
+            self.node, ExecutePayload, "/payload/execute", self._payload,
+            cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=group,
+        )
 
     def _camera(self, msg):
         if self.cameras[-1:] != [msg.data]:
@@ -85,6 +91,14 @@ class World:
                 detections=[TargetDetection(class_name=c, confidence=0.9) for c in sorted(self.seen)])
             frame.header.frame_id = "bottom_camera"
             self.vision_pub.publish(frame)
+
+    def _payload(self, handle):
+        """Like the payload server: open for open_sec, then close and succeed."""
+        self.payload_goals.append((time.monotonic(), handle.request))
+        time.sleep(handle.request.open_sec)
+        self.payload_done_mono = time.monotonic()
+        handle.succeed()
+        return ExecutePayload.Result(success=True, status_msg="COMPLETED_DROP_MARKER")
 
     def _execute(self, handle):
         self.goals.append(handle.request)
@@ -623,6 +637,30 @@ def test_the_trip_back_for_a_lost_marker_ends_when_the_marker_is_seen(start):
     world.seen = {"target_marker"}
     wait_for(lambda: "TRANSIT_POSE" in world.canceled)
     wait_for(lambda: servo_targets(world)[-1:] == ["target_marker"] and world.modes()[-1] == "VISUAL_SERVO")
+
+
+def test_after_the_drop_it_holds_position_then_surfaces(start):
+    task = dict(bin_task(sweep=False, look_sec=30.0),
+                payload={"required": True, "action_type": "DROP_MARKER", "open_sec": 1.0})
+    world, planner = start(objective_id="bin", objectives=[task], finish_modes={"TRANSIT_POSE", "VISUAL_SERVO"})
+    world.x = 0.8
+    world.seen = {"target_marker"}  # only the marker: straight to the marker alignment, which succeeds
+    wait_for(lambda: world.payload_goals)
+    opened_mono, drop = world.payload_goals[0]
+    assert (drop.action_type, drop.open_sec) == ("DROP_MARKER", pytest.approx(1.0))
+    assert planner._bb["active_stage"] == "bin:DROP_HOLD"
+    # Holding position over the bin while the dropper is open
+    wait_for(lambda: "HOLD_POSITION" in world.modes())
+    hold = [g for g in world.goals if g.mode == "HOLD_POSITION"][0]
+    assert hold.target_pose.pose.position.x == pytest.approx(0.8, abs=0.01)
+    assert hold.target_pose.pose.position.z == pytest.approx(0.6)  # the waypoint's depth
+    assert hold.hold_duration_sec > 1.0  # outlasts the opening; ended when the dropper closes
+    # Closed after open_sec: the hold ends, the objective succeeds, then it surfaces
+    wait_for(lambda: "HOLD_POSITION" in world.canceled)
+    assert world.payload_done_mono - opened_mono == pytest.approx(1.0, abs=0.1)
+    wait_for(lambda: planner._bb["objective_results"].get("bin") == "SUCCESS")
+    wait_for(lambda: "SURFACE_OCTAGON" in world.modes())
+    assert world.modes().index("SURFACE_OCTAGON") > world.modes().index("HOLD_POSITION")
 
 
 @pytest.mark.parametrize("success, code, status", [

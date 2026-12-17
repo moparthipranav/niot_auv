@@ -4,7 +4,7 @@ import math
 import pytest
 
 from guidance_servo_server import TERMINAL_DEFAULTS
-from terminal_guidance import AlignShot, BarHeight, LookAround, Sighting, State, TouchTarget, drop_error, wrap
+from terminal_guidance import AlignShot, BarHeight, HoldPosition, LookAround, Sighting, State, TouchTarget, drop_error, wrap
 
 DT = 1.0 / 30.0
 
@@ -231,3 +231,23 @@ def test_look_around_stops_on_sight_or_after_one_turn():
     outcome, _ = run(LookAround(1.0, 1.0), vehicle, lambda: vehicle.look_at(-1.0, 2.0, 1.0))
     assert outcome == "REACHED"
     assert vehicle.look_at(-1.0, 2.0, 1.0) is not None
+
+
+@pytest.mark.parametrize("yaw_deg, here, vx, vy", [
+    (0.0, (0.1, 0.0), -0.05, 0.0),    # 10 cm past the point: back up
+    (0.0, (0.0, -0.1), 0.0, 0.05),    # 10 cm to its left (+y is right): sway right
+    (90.0, (0.0, 0.1), -0.05, 0.0),   # facing +y, 10 cm past it: back up
+    (0.0, (-1.0, 0.0), 0.15, 0.0),    # far away: limited to the top speed
+])
+def test_hold_position_steers_back_to_the_point(yaw_deg, here, vx, vy):
+    hold = HoldPosition(0.0, 0.0, 0.5, math.radians(yaw_deg), hold_sec=10.0, gain=0.5, top_speed=0.15)
+    step = hold.step(State(0.0, *here, 0.5, math.radians(yaw_deg)), None)
+    assert (step.vx, step.vy) == (pytest.approx(vx, abs=1e-9), pytest.approx(vy, abs=1e-9))
+    assert (step.z, step.outcome) == (0.5, "")
+
+
+def test_hold_position_ends_after_the_hold_time():
+    hold = HoldPosition(0.0, 0.0, 0.5, 0.0, hold_sec=10.0)
+    assert hold.step(State(100.0, 0.0, 0.0, 0.5, 0.0), None).outcome == ""
+    assert hold.step(State(109.9, 0.0, 0.0, 0.5, 0.0), None).outcome == ""
+    assert hold.step(State(110.0, 0.0, 0.0, 0.5, 0.0), None).outcome == "REACHED"
