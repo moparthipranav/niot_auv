@@ -615,14 +615,16 @@ class BTPyTreesPlannerNode(Node):
             bin_stage.add_children([acquire_bin, align_bin])
             retry_bin = py_trees.decorators.Retry(name=f"{obj_id}_RetryBin", child=bin_stage, num_failures=max_retries)
 
-            # If marker detection is lost, return to last remembered bin pose and re-search
+            # If marker detection is lost, return to last remembered bin pose (at the waypoint's depth)
+            # and re-search. The trip ends the moment the marker is seen again, so alignment and the
+            # drop start straight away instead of after the whole trip.
             return_to_bin = py_trees.composites.Sequence(name=f"{obj_id}_ReturnToLastBin", memory=True)
             return_to_bin.add_children([
                 LambdaCondition(f"{obj_id}_HasLastBin", self._bb, lambda b: b.get("last_bin_pose") is not None),
-                make_transit_leaf(
+                until_seen(f"{obj_id}_GoBackUntilMarkerSeen", self._bb, marker_seen, make_transit_leaf(
                     self, self._bb, self._set_stage(obj, f"{obj_id}:RETURN_LAST_BIN"),
-                    pose_bb_key="last_bin_pose", name="GoToLastBinPose",
-                ),
+                    pose_bb_key="last_bin_pose", name="GoToLastBinPose", depth_from_waypoint=True,
+                )),
             ])
             recover_or_skip = py_trees.decorators.FailureIsSuccess(
                 name=f"{obj_id}_RecoverOrContinue", child=return_to_bin

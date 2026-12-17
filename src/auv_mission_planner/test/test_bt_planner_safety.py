@@ -600,6 +600,31 @@ def test_with_bin_and_marker_in_view_the_bin_servo_still_runs_first(start):
     assert planner._bb["active_stage"] == "bin:SERVO_BIN"
 
 
+def test_the_trip_back_for_a_lost_marker_ends_when_the_marker_is_seen(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=False, look_sec=30.0)],
+                           finish_modes={"TRANSIT_POSE"})
+    world.x = 1.0
+    world.seen = {"target_marker"}
+    wait_for(lambda: servo_targets(world) == ["target_marker"])
+    time.sleep(0.3)  # the position is remembered while the marker is seen
+    world.finish_modes = set()  # the trip back keeps running until the test ends it
+    world.seen = set()
+    world.x = 1.5
+    time.sleep(0.8)
+    world.fail_modes = {"VISUAL_SERVO"}  # marker lost: the servo gives up
+    wait_for(lambda: planner._bb["active_stage"] == "bin:RETURN_LAST_BIN")
+    world.fail_modes = set()
+    wait_for(lambda: world.modes()[-1:] == ["TRANSIT_POSE"])
+    goal = world.goals[-1]
+    assert goal.target_pose.pose.position.x == pytest.approx(1.0, abs=0.01)
+    assert goal.target_pose.pose.position.z == pytest.approx(0.6)  # the waypoint's depth
+    # Seen again before the trip is over (on the bench the depth is never reached):
+    # the trip stops and the marker servo, then the drop, follow at once
+    world.seen = {"target_marker"}
+    wait_for(lambda: "TRANSIT_POSE" in world.canceled)
+    wait_for(lambda: servo_targets(world)[-1:] == ["target_marker"] and world.modes()[-1] == "VISUAL_SERVO")
+
+
 @pytest.mark.parametrize("success, code, status", [
     (True, "REACHED", Status.SUCCESS),
     (True, "REACHED_FALLBACK", Status.SUCCESS),
