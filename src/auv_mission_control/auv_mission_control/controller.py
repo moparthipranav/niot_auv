@@ -19,12 +19,12 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from . import analysis, config_tools
+from . import analysis, config_tools, video
 
 RUN_ID = re.compile(r"\d{8}-\d{6}_[A-Za-z0-9_\-]+")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 RUN_FILES = ("run.json", "summary.json", "mission_config.yaml", "guidance_params.yaml",
-             "telemetry.jsonl", "launch.log")
+             "telemetry.jsonl", "launch.log", video.FRAMES_FILE, video.INFO_FILE) + video.VIDEO_NAMES
 FRESH_SEC = 1.0  # live data older than this counts as missing
 ZERO_CONFIRM_SEC = 3.0  # wait this long for the Pi to report (0, 0) after Zero position
 ZERO_TOLERANCE_M = 0.2
@@ -106,6 +106,9 @@ class MissionController:
         free_gb = shutil.disk_usage(self.data_dir).free / 1e9
         checks.append(self._check("disk", "Free disk space", "ok" if free_gb > 1.0 else "warn",
                                   f"{free_gb:.1f} GB"))
+        if launch.get("record_video"):
+            level, detail = video.writer_check()
+            checks.append(self._check("video", "Detection video", level, detail))
         return checks
 
     def _typed(self, payload: dict):
@@ -222,6 +225,8 @@ class MissionController:
                                             cwd=str(run_dir), env=env, start_new_session=True)
                 except OSError as exc:
                     self._event("warn", f"rosbag not started: {exc}")
+            if launch.get("record_video"):
+                self._start_video(run_dir, float(launch.get("video_fps") or 10.0))
             self._run, self._run_dir = meta, run_dir
             self._countdown = None
             self._end_seen_mono = None
@@ -229,6 +234,19 @@ class MissionController:
             self._log_pos = 0
             self._event("launch", "Nodes launched: " + " ".join(cmd[2:4]))
             return meta
+
+    def _video(self):
+        return getattr(self.node, "video", None)
+
+    def _start_video(self, run_dir: Path, fps: float) -> None:
+        recorder = self._video()
+        if recorder is None:
+            return
+        recorder.log = self._event
+        try:
+            self.node.start_video(run_dir, fps)
+        except Exception as exc:
+            self._event("warn", f"Detection video not started: {exc}")
 
     def _event(self, kind: str, text: str) -> None:
         self.node.recorder.write("event", {"kind": kind, "text": text}, force=True)
@@ -421,6 +439,12 @@ class MissionController:
     def _finish(self, exit_code) -> None:
         self._read_log()
         self._event("exit", f"Nodes exited (code {exit_code})")
+        recorder = self._video()
+        if recorder is not None and recorder.active:
+            try:
+                self.node.stop_video()
+            except Exception as exc:
+                self._event("warn", f"Detection video not closed cleanly: {exc}")
         self.node.recorder.close()
         if self._log_file is not None:
             self._log_file.close()
@@ -472,6 +496,7 @@ class MissionController:
                 "run": dict(run) if run else None,
                 "countdown": countdown,
                 "live": live,
+                "video": self._video().status() if self._video() is not None else None,
                 "log_tail": list(self._log_tail)[-150:],
             }
         state["preflight"] = self.preflight(live, run)  # outside the lock: it may open a socket
@@ -577,7 +602,8 @@ class MissionController:
                 continue
             entry = {"run_id": path.name, "started_at": meta.get("started_at"), "ended_at": meta.get("ended_at"),
                      "mode": meta.get("launch", {}).get("mode"), "objective_id": meta.get("launch", {}).get("objective_id"),
-                     "profile": meta.get("profile"), "notes": meta.get("notes", ""), "live": path.name == current}
+                     "profile": meta.get("profile"), "notes": meta.get("notes", ""), "live": path.name == current,
+                     "video": (path / video.INFO_FILE).exists()}
             summary_path = path / "summary.json"
             if summary_path.exists():
                 try:
@@ -600,6 +626,15 @@ class MissionController:
             summary = self._summarize(path, meta)
         summary["meta"] = meta
         summary["live"] = live
+        summary["video"] = None
+        info_path = path / video.INFO_FILE
+        if info_path.exists():
+            try:
+                info = json.loads(info_path.read_text())
+                if (path / str(info.get("file", ""))).exists():
+                    summary["video"] = info
+            except ValueError:
+                pass
         return summary
 
     def run_config(self, run_id: str) -> dict:

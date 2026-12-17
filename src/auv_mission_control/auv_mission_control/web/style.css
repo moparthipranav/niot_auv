@@ -174,3 +174,10 @@ pre.log .e { color: #ff8a80; } pre.log .w { color: #ffd166; }
 .modal h2 { font-size: 1.15rem; }
 .toast { position: fixed; bottom: 1rem; right: 1rem; z-index: 60; background: #0f1b2d; color: #fff; padding: .7rem 1rem; border-radius: 8px; max-width: 30rem; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
 .toast.fail { background: var(--fail); }
+
+/* detection video */
+.video-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.video-grid video { width: 100%; background: #000; border-radius: 6px; }
+.video-info h3 { margin: .7rem 0 .25rem; font-size: .9rem; }
+.video-info table { font-size: .82rem; }
+@media (max-width: 1000px) { .video-grid { grid-template-columns: 1fr; } }

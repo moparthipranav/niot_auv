@@ -16,11 +16,14 @@ from std_msgs.msg import Bool, Empty, Float32, Int32, Int32MultiArray, String
 
 from auv_interfaces.msg import ControlStatus, MotionSetpoint, TargetDetectionArray
 
+from .video import VideoRecorder, image_to_bgr
+
 CAMERA_TOPICS = {
     "front": "/vision/front/image",
     "bottom": "/vision/bottom/image",
     "annotated": "/vision/debug_image",
 }
+VIDEO_TOPIC = "/vision/debug_image"  # YOLO's frames with the boxes drawn
 CAMERA_IDLE_SEC = 15.0  # stop decoding a camera nobody has looked at for this long
 # Seconds between recorded samples, per topic. Changes of state are always recorded.
 RECORD_PERIOD = {"odom": 0.2, "pwm": 0.5, "setpoint": 0.5, "altitude": 1.0, "detections": 0.5,
@@ -118,6 +121,10 @@ class MissionControlNode(Node):
         self._camera_wanted: Dict[str, float] = {}
         self._camera_subs = {}
         self._camera_frames: Dict[str, tuple] = {}  # name -> (jpeg, wall time)
+        self.video = VideoRecorder()
+        self._video_sub = None
+        self._video_last = 0.0
+        self._targets_by_stamp = deque(maxlen=30)  # (stamp ns, wall time, detections) for the video
 
         self._command_pub = self.create_publisher(String, "/mission/command", 10)
         self._reset_origin_pub = self.create_publisher(Empty, "/navigation/reset_origin", 10)
@@ -132,6 +139,7 @@ class MissionControlNode(Node):
         self.create_subscription(String, "/vision/active_camera", self._camera_cb, 10)
         self.create_subscription(Int32, "/gripper/pwm", self._gripper_cb, 10)
         self.create_timer(0.5, self._manage_cameras)
+        self.create_timer(0.5, self._manage_video)
 
     # ---- live state ----
     def _set(self, topic: str, data) -> None:
@@ -222,6 +230,13 @@ class MissionControlNode(Node):
         self._set("targets", data)
         if data:
             self.recorder.write("detections", data)
+        if self.video.active:
+            full = [dict(d, err_u=round(float(m.err_u_px), 1), err_v=round(float(m.err_v_px), 1),
+                         area=round(float(m.area_px)), w=round(float(m.width_px)), h=round(float(m.height_px)))
+                    for d, m in zip(data, msg.detections)]
+            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            with self._lock:
+                self._targets_by_stamp.append((stamp, time.time(), full))
 
     def _camera_cb(self, msg: String) -> None:
         self._set("camera", msg.data)
@@ -230,6 +245,73 @@ class MissionControlNode(Node):
     def _gripper_cb(self, msg: Int32) -> None:
         self._set("gripper", int(msg.data))
         self.recorder.write("gripper", int(msg.data), change_key=int(msg.data))
+
+    # ---- detection video, subscribed only while a run records one ----
+    def start_video(self, run_dir: Path, fps: float) -> None:
+        self._video_last = 0.0
+        with self._lock:
+            self._targets_by_stamp.clear()
+        self.video.start(run_dir, fps)
+
+    def stop_video(self) -> Optional[dict]:
+        return self.video.stop()
+
+    def _manage_video(self) -> None:
+        if self.video.active and self._video_sub is None:
+            self._video_sub = self.create_subscription(Image, VIDEO_TOPIC, self._video_cb, qos_profile_sensor_data)
+        elif not self.video.active and self._video_sub is not None:
+            self.destroy_subscription(self._video_sub)
+            self._video_sub = None
+
+    def _detections_for(self, msg: Image) -> list:
+        """The detections YOLO published for this very image (same header stamp)."""
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        with self._lock:
+            entries = list(self._targets_by_stamp)
+        for entry_stamp, _, dets in reversed(entries):
+            if stamp and entry_stamp == stamp:
+                return dets
+        # No exact match (stamps not set): the latest detections, if recent
+        if entries and time.time() - entries[-1][1] < 0.5:
+            return entries[-1][2]
+        return []
+
+    def _video_cb(self, msg: Image) -> None:
+        now = time.time()
+        fps = float((self.video.status() or {}).get("fps") or 10.0)
+        if now - self._video_last < 0.9 / fps:
+            return  # YOLO is faster than the video: skip the extra frames
+        self._video_last = now
+        try:
+            image = image_to_bgr(msg)
+        except Exception as exc:  # a bad frame must not kill the node
+            self.get_logger().warn(f"Could not decode a video frame: {exc}", throttle_duration_sec=10.0)
+            return
+        if image is None:
+            return
+        live = self.live()
+
+        def value(topic):
+            entry = live.get(topic)
+            return None if entry is None or entry["age"] > 2.0 else entry["data"]
+
+        status = value("status") or {}
+        odom = value("odom")
+        info = {
+            "t": round(now, 3),
+            "run_t": round(now - (self.video.run_t0 or now), 2),
+            "stage": status.get("active_stage"),
+            "camera": value("camera"),
+            "detections": self._detections_for(msg),
+            "setpoint": value("setpoint"),
+            "pwm": value("pwm"),
+            "gripper": value("gripper"),
+            "odom": {k: round(v, 3) for k, v in odom.items()} if odom else None,
+            "altitude": value("altitude"),
+            "dvl": value("dvl"),
+            "control": value("control"),
+        }
+        self.video.add(image, info)
 
     # ---- camera snapshots, decoded only while someone is watching ----
     def want_camera(self, name: str) -> Optional[tuple]:

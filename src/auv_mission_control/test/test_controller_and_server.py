@@ -16,6 +16,7 @@ from auv_mission_control.analysis import read_records
 from auv_mission_control.controller import ControllerError, MissionController
 from auv_mission_control.ros_link import Recorder
 from auv_mission_control.server import make_handler
+from auv_mission_control.video import VideoRecorder
 
 SRC = Path(__file__).resolve().parents[2]
 PATHS = {
@@ -56,6 +57,13 @@ class FakeNode:
         self.odom = None  # (x, y) the Pi reports, or None for no odometry
         self.zero_works = True  # False: a Pi daemon without reset_origin
         self.resets = 0
+        self.video = VideoRecorder()
+
+    def start_video(self, run_dir, fps):
+        self.video.start(run_dir, fps)
+
+    def stop_video(self):
+        return self.video.stop()
 
     def live(self):
         live = {"status": {"data": dict(self.status), "age": 0.1}} if self.status else {}
@@ -299,3 +307,76 @@ def test_files_outside_the_page_are_not_served(api):
     for path in ("/../server.py", "/%2e%2e/server.py", "/api/runs/..%2f..%2fetc/files/run.json",
                  "/api/runs/20250101-000000_full/files/../../x"):
         assert api("GET", path)[0] == 404, path
+
+
+def test_a_run_records_the_detection_video(setup):
+    import numpy as np
+
+    controller, node, _ = setup
+    cfg = controller.defaults()
+    cfg["launch"].update(record_video=True, video_fps=5)
+    meta = controller.launch(cfg)
+    assert node.video.active
+    t = time.time()
+    for i in range(3):
+        node.video.add(np.zeros((48, 64, 3), dtype=np.uint8), {"t": t + i * 0.2, "run_t": i * 0.2})
+    wait_for(lambda: (controller.state()["video"] or {}).get("frames_written", 0) >= 3)
+    controller.stop()
+    run_dir = controller.runs_dir / meta["run_id"]
+    wait_for(lambda: (run_dir / "summary.json").exists(), timeout=40)
+    assert not node.video.active
+    run = controller.get_run(meta["run_id"])
+    assert run["video"]["frames"] == 3 and run["video"]["fps"] == 5.0
+    assert controller.run_file(meta["run_id"], run["video"]["file"]).exists()
+    assert controller.run_file(meta["run_id"], "video_frames.jsonl").exists()
+    assert [r for r in controller.list_runs() if r["run_id"] == meta["run_id"]][0]["video"] is True
+    events = [e["text"] for e in run["events"]]
+    assert any("Detection video saved" in e for e in events)
+
+
+def test_video_settings_are_checked(setup):
+    controller, _, _ = setup
+    cfg = controller.defaults()
+    cfg["launch"].update(record_video=True, video_fps=0.0)
+    assert any("between 1 and 30" in e for e in controller.check_config(cfg)["errors"])
+    cfg["launch"].update(video_fps=10.0, use_remote_yolo=False, launch_yolo=False)
+    assert any("no YOLO" in w for w in controller.check_config(cfg)["warnings"])
+    checks = {c["id"]: c for c in controller.hardware_checks(cfg)}
+    assert checks["video"]["level"] in ("ok", "warn")
+
+
+def test_run_files_are_streamed_with_ranges(setup):
+    controller, _, _ = setup
+    run_dir = controller.runs_dir / "20260101-000000_full"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text("{}")
+    body = bytes(range(256)) * 40
+    (run_dir / "detection_video.mp4").write_bytes(body)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(controller))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        def get(path, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            conn.request("GET", path, headers=headers or {})
+            response = conn.getresponse()
+            data = response.read()
+            conn.close()
+            return response, data
+
+        url = "/api/runs/20260101-000000_full/files/detection_video.mp4"
+        response, data = get(url)
+        assert response.status == 200 and data == body
+        assert response.getheader("Content-Type") == "video/mp4"
+        assert "attachment" in response.getheader("Content-Disposition")
+        response, data = get(url + "?inline=1", {"Range": "bytes=100-199"})
+        assert response.status == 206 and data == body[100:200]
+        assert response.getheader("Content-Range") == f"bytes 100-199/{len(body)}"
+        assert response.getheader("Content-Disposition") is None
+        response, data = get(url, {"Range": "bytes=-10"})
+        assert response.status == 206 and data == body[-10:]
+        response, data = get(url, {"Range": "bytes=9000-"})
+        assert response.status == 206 and data == body[9000:]
+        assert get(url, {"Range": "bytes=99999-"})[0].status == 416
+    finally:
+        server.shutdown()
+        server.server_close()

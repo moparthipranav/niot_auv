@@ -30,6 +30,8 @@ DEFAULT_LAUNCH = {
     "bin_class": "0",
     "target_marker_class": "1",
     "record_bag": False,
+    "record_video": False,  # YOLO's annotated frames + the numbers behind the thrusters, in the run folder
+    "video_fps": 10.0,
     "auto_stop_after_sec": 60.0,  # stop the nodes this long after the mission ends; 0 = never
 }
 
@@ -273,6 +275,12 @@ def validate(mission_config: dict, guidance: dict, launch: dict) -> Dict[str, Li
                 f"uses the {name} camera: set the device, or set the objective's camera to "
                 f"'{'front' if name == 'bottom' else 'bottom'}'"
             )
+    if launch.get("record_video"):
+        fps = _number(launch.get("video_fps"))
+        if fps is None or not 1.0 <= fps <= 30.0:
+            errors.append("Video frames per second must be between 1 and 30")
+        if not (launch.get("use_remote_yolo") or launch.get("launch_yolo")):
+            warnings.append("The detection video records YOLO's frames, but no YOLO is switched on")
     for key in LAUNCH_ARGS:
         if any(c.isspace() for c in str(launch.get(key, ""))):
             errors.append(f"launch setting {key} must not contain spaces")

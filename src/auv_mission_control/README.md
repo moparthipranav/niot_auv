@@ -63,6 +63,26 @@ as usual; the **Pi telemetry** check turns green once it talks over the UART.
    the AUV was), events, detections, and warnings and errors from the log. Add notes,
    download the files, or load the run's settings back into Setup.
 
+### Detection video
+
+Tick **Launch → Record the YOLO detection video** before launching. Mission control
+records YOLO's own frames (`/vision/debug_image`, boxes and confidence already drawn)
+and puts a panel beside each one: the time and stage, every detection (confidence,
+centre, x/y error from the image centre in pixels, area, offset in metres), the guidance
+setpoint (vx, vy, depth, yaw), the six thruster PWMs and the gripper, and the vehicle's
+position, depth, altitude and DVL lock. A line from the image centre to each target shows
+the error the servo is correcting.
+
+The video runs in real time at the chosen frame rate (a frame is held until YOLO sends
+the next; gaps longer than 5 s are cut). The top bar shows **REC video** while it records.
+Under **Results** the run gets a player: playing it moves the cursor on the plots and the
+map and fills a table with that frame's numbers; clicking a plot jumps the video there.
+`video_frames.jsonl` has the same numbers for every frame, for your own analysis.
+
+It uses H.264 MP4 when OpenCV can write it (Chrome, Edge and Firefox play it), else WebM;
+if only MJPG works, download the file and open it in VLC. **Check hardware** reports which.
+Expect roughly 2–5 MB a minute at 10 fps. Frames are recorded only while YOLO runs.
+
 ## Where things are kept
 
 On the Jetson, in `mission_data/` next to `start-auv.sh` (`/ws/mission_data` in the
@@ -76,6 +96,8 @@ mission_data/
     telemetry.jsonl                   status, odometry, setpoints, PWM, DVL, detections, events
     launch.log                        output of every node
     run.json, summary.json            settings, times, verdict
+    detection_video.mp4               only if "Record the YOLO detection video" was on
+    video_frames.jsonl, video.json    the numbers shown in each frame; codec, length, size
     bag/                              only if "Also record a rosbag" was on
   server.log
 ```

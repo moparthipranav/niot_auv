@@ -7,6 +7,7 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import signal
 import socket
 import threading
@@ -23,6 +24,9 @@ from .controller import ControllerError, MissionController
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAX_BODY = 4 * 1024 * 1024
+CHUNK = 256 * 1024
+RUN_FILE_TYPES = {".json": "application/json", ".mp4": "video/mp4", ".webm": "video/webm",
+                  ".avi": "video/x-msvideo"}
 
 
 def default_data_dir() -> Path:
@@ -51,6 +55,47 @@ def make_handler(controller: MissionController):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
+
+        def _send_file(self, path: Path, content_type: str, download_name: str, inline: bool) -> None:
+            """Stream a file; answer Range requests so the browser can seek in a video."""
+            size = path.stat().st_size
+            start, end = 0, size - 1
+            status = 200
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+            if match and size > 0 and (match.group(1) or match.group(2)):
+                if match.group(1):
+                    start = int(match.group(1))
+                    end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+                else:  # the last N bytes
+                    start = max(0, size - int(match.group(2)))
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = 206
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(end - start + 1 if size else 0))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            if not inline:
+                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.end_headers()
+            if self.command == "HEAD" or size == 0:
+                return
+            with open(path, "rb") as f:
+                f.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = f.read(min(CHUNK, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def _json(self, data, status: int = 200) -> None:
             self._send(status, json.dumps(data).encode("utf-8"), "application/json")
@@ -167,7 +212,7 @@ def make_handler(controller: MissionController):
                 return self._send(200, frame[0], "image/jpeg",
                                   {"X-Frame-Age": f"{time.time() - frame[1]:.1f}"})
             if parts[:1] == ["runs"]:
-                return self._runs(method, rest)
+                return self._runs(method, rest, query)
             self._error(404, "Unknown API call")
 
         def _profiles(self, method: str, rest) -> None:
@@ -184,7 +229,7 @@ def make_handler(controller: MissionController):
                 return self._json({"ok": True})
             self._error(405, "Method not allowed")
 
-        def _runs(self, method: str, rest) -> None:
+        def _runs(self, method: str, rest, query=None) -> None:
             if method == "GET" and not rest:
                 return self._json({"runs": controller.list_runs()})
             if not rest:
@@ -202,9 +247,9 @@ def make_handler(controller: MissionController):
                 return self._json({"ok": True})
             if method == "GET" and len(rest) == 3 and rest[1] == "files":
                 path = controller.run_file(run_id, rest[2])
-                content_type = "application/json" if path.suffix == ".json" else "text/plain; charset=utf-8"
-                return self._send(200, path.read_bytes(), content_type,
-                                  {"Content-Disposition": f'attachment; filename="{run_id}_{path.name}"'})
+                content_type = RUN_FILE_TYPES.get(path.suffix, "text/plain; charset=utf-8")
+                inline = (query or {}).get("inline", ["0"])[0] == "1"
+                return self._send_file(path, content_type, f"{run_id}_{path.name}", inline)
             self._error(404, "Unknown run call")
 
     return Handler

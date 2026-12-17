@@ -846,6 +846,8 @@ const LAUNCH_FIELDS = [
   ['serial_port', 'Pi UART device'],
   ['serial_baud', 'Pi UART baud'],
   ['record_bag', 'Also record a rosbag', 'Telemetry is always recorded; a bag adds every message'],
+  ['record_video', 'Record the YOLO detection video', 'YOLO\'s frames with the boxes, plus a panel with each detection (confidence, x/y error), the guidance setpoint and the thruster PWM. Watch it under Results; about 2–5 MB a minute'],
+  ['video_fps', 'Video frames per second', '1–30. YOLO frames beyond this are skipped'],
   ['auto_stop_after_sec', 'Stop the nodes after the mission ends (s)', '0 keeps them running until you press Stop'],
 ];
 function renderLaunchForm() {
@@ -1005,6 +1007,13 @@ function renderState() {
   else if (st.run) { pill.className = 'pill warn'; pill.textContent = 'Saving results…'; }
   else { pill.className = 'pill'; pill.textContent = 'Idle'; }
   $('#abortTop').classList.toggle('hidden', !(st.process.running || underway));
+  const vid = $('#videoPill');
+  vid.classList.toggle('hidden', !st.video);
+  if (st.video) {
+    const n = st.video.frames_written || 0;
+    vid.className = `pill ${n ? 'fail' : 'warn'}`;
+    vid.textContent = n ? `REC video ${fmtT(n / (st.video.fps || 10))}` : 'Video: waiting for YOLO frames';
+  }
 
   // launch tab
   $('#preflight').innerHTML = checksHtml(st.preflight);
@@ -1110,7 +1119,7 @@ async function loadRuns() {
     return `<li data-run="${esc(r.run_id)}" class="${r.run_id === S.runId ? 'active' : ''}">
       <div class="when">${when ? esc(when.toLocaleDateString()) + ' ' + esc(when.toLocaleTimeString()) : esc(r.run_id)}</div>
       <div class="small">${esc(what)}${r.profile ? ' · ' + esc(r.profile) : ''}${r.mission_duration_sec ? ' · ' + fmtT(r.mission_duration_sec) : ''}</div>
-      <div><span class="pill ${esc(v.level)} plain small">${esc(v.text)}</span></div>
+      <div><span class="pill ${esc(v.level)} plain small">${esc(v.text)}</span>${r.video ? ' <span class="pill plain small">video</span>' : ''}</div>
       ${r.notes ? `<div class="small muted">${esc(r.notes)}</div>` : ''}</li>`;
   }).join('') : '<li class="muted">No runs yet.</li>';
   $$('#runs li[data-run]').forEach((li) => (li.onclick = () => openRun(li.dataset.run)));
@@ -1141,9 +1150,11 @@ async function openRun(runId) {
 
 function renderRun() {
   const r = S.run, meta = r.meta || {};
+  S.onPlotClick = null;
   const objIds = (r.objectives || []).map((o) => o.id);
   const total = Math.max(r.recorded_sec || 0, 1);
   const files = ['telemetry.jsonl', 'launch.log', 'mission_config.yaml', 'guidance_params.yaml', 'run.json', 'summary.json'];
+  if (r.video) files.unshift(r.video.file, 'video_frames.jsonl');
   const tiles = [
     ['Mission time', r.mission_duration_sec !== null && r.mission_duration_sec !== undefined ? fmtT(r.mission_duration_sec) : '–'],
     ['Distance', `${num(r.distance_m, 1)} m`],
@@ -1167,6 +1178,7 @@ function renderRun() {
       <div class="gantt">${r.stages.map((s) => `<div title="${esc(s.stage)} ${fmtT(s.start)}–${fmtT(s.end)} (${num(s.duration, 1)} s)" style="left:${(s.start / total) * 100}%;width:${Math.max(0.15, (s.duration / total) * 100)}%;background:${stageColor(s.stage, objIds)}"></div>`).join('')}</div>
       <div class="gantt-legend">${stagesLegend.map((s) => `<span style="--c:${stageColor(objIds.includes(s) ? s + ':' : s, objIds)}">${esc(s)}</span>`).join('')}</div>
     </div>
+    ${r.video ? videoPanelHtml(r) : ''}
     <div class="grid2" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
       <div class="panel"><h2>Track</h2><div class="canvas-wrap"><canvas id="runMap" class="map"></canvas></div>
         <p class="muted small">Blue at the start to orange at the end. Hover a plot to see where the AUV was.</p></div>
@@ -1219,7 +1231,108 @@ function renderRun() {
     try { await api('DELETE', `/api/runs/${runId}`); S.runId = null; $('#runDetail').innerHTML = ''; loadRuns(); } catch (e) { toast(e.message, true); }
   };
   drawRun();
+  if (r.video) setupVideo(r);
 }
+
+// ---- detection video: the video moves the cursor on the plots; clicking a plot moves the video ----
+function videoPanelHtml(r) {
+  const v = r.video;
+  const src = `/api/runs/${esc(r.meta.run_id)}/files/${esc(v.file)}?inline=1`;
+  const player = v.browser
+    ? `<video id="runVideo" controls preload="metadata" src="${src}"></video>`
+    : `<div class="banner warn">This video was written as ${esc(v.codec)}, which browsers cannot play. Download it (button below) and open it in VLC.</div>`;
+  return `<div class="panel">
+    <h2>Detection video</h2>
+    <div class="video-grid">
+      <div>${player}
+        <p class="muted small">${num(v.duration_sec, 0)} s · ${esc(v.fps)} fps · ${num(v.size_mb, 1)} MB · ${esc(v.codec)}${v.dropped ? ` · ${v.dropped} frames dropped (Jetson busy)` : ''}.
+        Playing moves the orange cursor on the plots and the map; click a plot to jump the video there.</p></div>
+      <div id="videoInfo" class="video-info muted small">Loading the frame data…</div>
+    </div></div>`;
+}
+
+async function setupVideo(r) {
+  const runId = r.meta.run_id;
+  S.videoFrames = [];
+  S.onPlotClick = null;
+  try {
+    const res = await fetch(`/api/runs/${runId}/files/video_frames.jsonl?inline=1`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    if (S.runId !== runId) return;
+    S.videoFrames = text.split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean);
+  } catch (e) {
+    const box = $('#videoInfo');
+    if (box) box.textContent = `No frame data: ${e.message}`;
+    return;
+  }
+  const video = $('#runVideo');
+  const t0 = r.t0 || 0;
+  const show = () => {
+    const f = frameAtVideoTime(video ? video.currentTime : 0);
+    renderVideoInfo(f);
+    if (f) { S.cursorT = f.t - t0; drawRun(); }
+  };
+  if (video) {
+    let pending = false;
+    const sync = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; show(); }); } };
+    video.addEventListener('timeupdate', sync);
+    video.addEventListener('seeked', sync);
+    S.onPlotClick = (t) => {
+      const f = frameAtRunTime(t0 + t);
+      if (f && $('#runVideo') === video) video.currentTime = f.video_t + 0.001;
+    };
+  }
+  renderVideoInfo(S.videoFrames[0]);
+}
+
+function frameAtVideoTime(vt) {
+  const fr = S.videoFrames || [];
+  if (!fr.length) return null;
+  let lo = 0, hi = fr.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (fr[mid].video_t <= vt + 1e-6) lo = mid; else hi = mid - 1; }
+  return fr[lo];
+}
+function frameAtRunTime(t) {
+  const fr = S.videoFrames || [];
+  if (!fr.length) return null;
+  let best = fr[0];
+  for (const f of fr) { if (Math.abs(f.t - t) < Math.abs(best.t - t)) best = f; if (f.t > t) break; }
+  return best;
+}
+
+function renderVideoInfo(f) {
+  const box = $('#videoInfo');
+  if (!box) return;
+  if (!f) { box.textContent = 'No frames.'; return; }
+  box.classList.remove('muted');
+  const deg = (r) => (r === null || r === undefined ? '–' : num((r * 180) / Math.PI, 0) + '°');
+  const sp = f.setpoint || {}, o = f.odom || {}, pwm = f.pwm || [];
+  const dets = (f.detections || []).map((d) => `<tr><td>${esc(d.class)}</td><td class="num">${num(d.conf)}</td>
+      <td class="num">${num(d.u, 0)}, ${num(d.v, 0)}</td><td class="num">${num(d.err_u, 0)}, ${num(d.err_v, 0)}</td>
+      <td class="num">${num(d.area, 0)}</td><td class="num">${d.x || d.y || d.z ? `${num(d.x)}, ${num(d.y)}, ${num(d.z)}` : '–'}</td></tr>`).join('');
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between"><b>${fmtT(f.run_t || 0)} · ${esc(new Date(f.t * 1000).toLocaleTimeString())}</b><span class="mono">${esc(f.stage || '–')}</span></div>
+    <h3>Detections${f.camera ? ` (${esc(f.camera)} camera)` : ''}</h3>
+    <table><tr><th>Class</th><th class="num">Conf</th><th class="num">Centre u, v (px)</th><th class="num">Error x, y (px)</th><th class="num">Area</th><th class="num">Offset x, y, z (m)</th></tr>
+    ${dets || '<tr><td colspan="6" class="muted">None in this frame</td></tr>'}</table>
+    <h3>Guidance setpoint</h3>
+    <table><tr><th>Mode</th><th class="num">vx</th><th class="num">vy</th><th class="num">z</th><th class="num">Yaw</th><th class="num">Yaw rate</th></tr>
+    <tr><td>${esc(sp.mode || '–')}</td><td class="num">${num(sp.vx_des)}</td><td class="num">${num(sp.vy_des)}</td><td class="num">${num(sp.z_des)}</td><td class="num">${deg(sp.yaw_des)}</td><td class="num">${deg(sp.yaw_rate_des)}/s</td></tr></table>
+    <h3>Thrusters (PWM µs)</h3>
+    <table><tr>${['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'Grip'].map((t) => `<th class="num">${t}</th>`).join('')}</tr>
+    <tr>${[0, 1, 2, 3, 4, 5, 6].map((i) => `<td class="num">${pwm[i] ?? (i === 6 && f.gripper !== undefined && f.gripper !== null ? f.gripper : '–')}</td>`).join('')}</tr></table>
+    <h3>Vehicle</h3>
+    <table><tr><th class="num">x</th><th class="num">y</th><th class="num">Depth</th><th class="num">Yaw</th><th class="num">Altitude</th><th>DVL</th></tr>
+    <tr><td class="num">${num(o.x)}</td><td class="num">${num(o.y)}</td><td class="num">${num(o.z)}</td><td class="num">${deg(o.yaw)}</td><td class="num">${num(f.altitude)}</td><td>${f.dvl === true ? 'lock' : f.dvl === false ? '<span class="result FAILED">no lock</span>' : '–'}</td></tr></table>`;
+}
+
+document.addEventListener('click', (ev) => {
+  const canvas = ev.target;
+  if (!(canvas instanceof HTMLCanvasElement) || !canvas._plot || !S.onPlotClick || S.tab !== 'results') return;
+  const pl = canvas._plot, rect = canvas.getBoundingClientRect();
+  S.onPlotClick(pl.t0 + ((ev.clientX - rect.left - pl.L) / (pl.w - pl.L - pl.R)) * (pl.t1 - pl.t0));
+});
 
 function drawRun() {
   if (S.tab !== 'results' || !S.run || !$('#runMap')) return;

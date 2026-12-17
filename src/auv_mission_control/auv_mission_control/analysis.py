@@ -229,6 +229,7 @@ def summarize(records: Iterable[dict], log_path: Optional[Path] = None, meta: Op
         "final_stage": final_stage,
         "abort_reason": abort_reason,
         "octagon_confirmed": bool(last_status.get("octagon_confirmed")),
+        "t0": t0,  # wall time of plot time 0
         "recorded_sec": round(t_end - t0, 1),
         "mission_start": rel(mission_start_t) if mission_start_t is not None else None,
         "mission_duration_sec": (round(mission_end_t - rel(mission_start_t), 1)
