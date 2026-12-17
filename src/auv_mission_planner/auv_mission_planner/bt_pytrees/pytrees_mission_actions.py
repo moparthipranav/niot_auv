@@ -20,7 +20,8 @@ def _make_pose_stamped(node: Node, wp: dict, frame_id: str = "map") -> PoseStamp
     return msg
 
 def _guidance_result(result_msg) -> Status:
-    if result_msg.success and result_msg.outcome_code == "REACHED":
+    # REACHED_FALLBACK: a bin/marker alignment that timed out close enough to drop anyway
+    if result_msg.success and result_msg.outcome_code in ("REACHED", "REACHED_FALLBACK"):
         return Status.SUCCESS
     return Status.FAILURE
 

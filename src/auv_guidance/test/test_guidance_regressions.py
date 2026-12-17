@@ -227,19 +227,19 @@ def test_gate_timer_pauses_during_dvl_loss(harness):
 
 def test_bin_alignment_in_metres_when_altitude_is_known(harness):
     cfg = harness.server._terminal_cfg["drop"]
-    cfg["dropper_forward_m"] = 0.15
+    cfg["dropper_forward_m"] = 0.30
     cfg["target_height_m"] = 0.0
     harness.altitude = 1.0
     wait_for(lambda: harness.server._current_altitude() is not None)
-    # Centred under the camera, so the 15 cm dropper offset still has to be corrected (backwards)
+    # Centred under the camera, so the 30 cm dropper offset still has to be corrected (backwards)
     harness.detection = make_detection("target_marker")
     result = harness.start_servo(timeout_sec=10.0)
     wait_for(lambda: harness.setpoints[-1].mode == "VISUAL_SERVO" and harness.setpoints[-1].vx_des < -0.05)
     time.sleep(0.6)
     assert not result.done()
-    # Under the dropper (15 cm ahead = 93 px up), but still moving
+    # Under the dropper (30 cm ahead = 186 px up), but still moving
     harness.vx = 0.2
-    harness.detection = make_detection("target_marker", err_v=-93.0)
+    harness.detection = make_detection("target_marker", err_v=-186.0)
     time.sleep(0.8)
     assert not result.done()
     harness.vx = 0.0
@@ -258,10 +258,40 @@ def test_bin_alignment_speed_follows_the_drop_settings(harness):
     harness.start_servo(timeout_sec=5.0)
     wait_for(lambda: harness.setpoints[-1].mode == "VISUAL_SERVO" and harness.setpoints[-1].vx_des < -0.1)
     assert harness.setpoints[-1].vx_des == pytest.approx(-0.15)
-    # 10 cm behind: 0.5 m/s per metre gives 0.05 m/s
-    harness.detection = make_detection("target_marker", err_v=62.05)
-    wait_for(lambda: harness.setpoints[-1].vx_des > -0.1)
-    assert harness.setpoints[-1].vx_des == pytest.approx(-0.05, abs=0.002)
+    # 24 cm behind (outside tol_m, so still aligning): 0.5 m/s per metre gives 0.12 m/s
+    harness.detection = make_detection("target_marker", err_v=148.92)
+    wait_for(lambda: harness.setpoints[-1].vx_des > -0.14)
+    assert harness.setpoints[-1].vx_des == pytest.approx(-0.12, abs=0.002)
+
+
+@pytest.mark.parametrize("err_v, outcome", [(155.0, "REACHED_FALLBACK"), (250.0, "TIMEOUT")])
+def test_bin_alignment_that_times_out_close_enough_still_counts(harness, err_v, outcome):
+    harness.server._terminal_cfg["drop"]["target_height_m"] = 0.0
+    harness.altitude = 1.0
+    wait_for(lambda: harness.server._current_altitude() is not None)
+    # 155 px at 1 m: 0.25 m off, outside tol_m 0.20 but inside fallback_tol_m 0.30; 250 px: 0.40 m
+    harness.detection = make_detection("target_marker", err_v=err_v)
+    result = harness.start_servo(timeout_sec=1.5)
+    wait_for(result.done)
+    assert result.result().result.outcome_code == outcome
+    assert result.result().result.success == (outcome == "REACHED_FALLBACK")
+
+
+def test_fallback_in_pixels_without_altitude(harness):
+    # 50 px: outside the 18 px tolerance, inside fallback_tol_px 60
+    harness.detection = make_detection("target_marker", err_u=50.0)
+    result = harness.start_servo(timeout_sec=1.5)
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "REACHED_FALLBACK"
+
+
+def test_no_fallback_when_the_target_was_not_seen_recently(harness):
+    harness.detection = make_detection("target_marker", err_u=50.0)
+    result = harness.start_servo(timeout_sec=1.5)
+    time.sleep(0.2)
+    harness.detection = None
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "TIMEOUT"
 
 
 def test_bin_alignment_falls_back_to_pixels_without_altitude(harness):

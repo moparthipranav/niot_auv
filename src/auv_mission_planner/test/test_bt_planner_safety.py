@@ -533,8 +533,9 @@ def test_a_lost_bin_is_looked_for_where_it_was_last_seen(start, sweep):
     world.fail_modes = {"VISUAL_SERVO"}
     wait_for(lambda: planner._bb["active_stage"] == "bin:RETURN_BIN_SEEN")
     world.fail_modes = set()
+    # The stage is set just before the goal reaches guidance
+    wait_for(lambda: world.modes()[-1:] == ["TRANSIT_POSE"])
     goal = world.goals[-1]
-    assert goal.mode == "TRANSIT_POSE"
     assert goal.target_pose.pose.position.x == pytest.approx(1.0, abs=0.01)
     assert goal.target_pose.pose.position.z == pytest.approx(0.6)  # the waypoint's depth
     # Seen again on the way back: the trip stops and alignment starts at once
@@ -557,9 +558,55 @@ def test_with_the_sweep_on_it_sweeps_only_after_looking_where_the_bin_was(start)
     wait_for(lambda: stages_seen(planner, stages, "bin:SEARCH_BIN"))
     world.fail_modes = set()
     assert stages.index("bin:RETURN_BIN_SEEN") < stages.index("bin:LOOK_BIN") < stages.index("bin:SEARCH_BIN")
-    assert world.modes()[-2:] == ["TRANSIT_POSE", "SEARCH_SWEEP"]
+    wait_for(lambda: world.modes()[-2:] == ["TRANSIT_POSE", "SEARCH_SWEEP"])
 
 
 def test_old_configs_still_sweep_for_a_bin_never_seen(start):
     world, planner = start(objective_id="bin", objectives=[bin_task()], finish_modes={"TRANSIT_POSE"})
     wait_for(lambda: world.modes()[-1:] == ["SEARCH_SWEEP"])
+
+
+def servo_targets(world):
+    return [g.target_class for g in world.goals if g.mode == "VISUAL_SERVO"]
+
+
+def test_only_the_marker_in_view_skips_the_bin_servo(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=False, look_sec=30.0)],
+                           finish_modes={"TRANSIT_POSE"})
+    wait_for(lambda: planner._bb["active_stage"] == "bin:LOOK_BIN")
+    world.x = 0.7
+    world.seen = {"target_marker"}  # close to the bin: only the marker is recognised
+    wait_for(lambda: servo_targets(world))
+    assert servo_targets(world) == ["target_marker"]
+    assert planner._bb["active_stage"] == "bin:SERVO_MARKER"
+    # The marker lies in the bin, so its sighting is remembered as the bin's position
+    assert planner._bb["last_bin_pose"]["x"] == pytest.approx(0.7, abs=0.01)
+
+
+def test_the_marker_stops_the_sweep(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=True)], finish_modes={"TRANSIT_POSE"})
+    wait_for(lambda: world.modes()[-1:] == ["SEARCH_SWEEP"])
+    world.seen = {"target_marker"}
+    wait_for(lambda: servo_targets(world) == ["target_marker"])
+    wait_for(lambda: "SEARCH_SWEEP" in world.canceled)
+
+
+def test_with_bin_and_marker_in_view_the_bin_servo_still_runs_first(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=False, look_sec=30.0)],
+                           finish_modes={"TRANSIT_POSE"})
+    world.seen = {"bin", "target_marker"}
+    wait_for(lambda: servo_targets(world))
+    assert servo_targets(world) == ["bin"]
+    assert planner._bb["active_stage"] == "bin:SERVO_BIN"
+
+
+@pytest.mark.parametrize("success, code, status", [
+    (True, "REACHED", Status.SUCCESS),
+    (True, "REACHED_FALLBACK", Status.SUCCESS),
+    (False, "TIMEOUT", Status.FAILURE),
+    (False, "TARGET_LOST", Status.FAILURE),
+])
+def test_a_fallback_alignment_lets_the_drop_go_ahead(success, code, status):
+    from types import SimpleNamespace
+    from auv_mission_planner.bt_pytrees.pytrees_mission_actions import _guidance_result
+    assert _guidance_result(SimpleNamespace(success=success, outcome_code=code)) == status

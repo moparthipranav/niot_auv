@@ -107,8 +107,8 @@ bt_mission_planner:
        servo:
         enabled: true
         timeout_sec: 60.0
-        hold_duration_sec: 1.0
-        pixel_err_tol_px: 25.0
+        hold_duration_sec: 0.5
+        pixel_err_tol_px: 40.0
        payload:
         required: true
         action_type: "DROP_MARKER"

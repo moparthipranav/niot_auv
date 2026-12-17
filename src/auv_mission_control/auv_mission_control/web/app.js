@@ -47,6 +47,8 @@ const HINTS = {
   vision_coast_timeout_sec: 'During alignment, keep steering on the last detection this long after it is missed, then hold still (s).',
   align_gain: 'Bin: speed (m/s) per metre between the dropper and the target while aligning. Lower is slower but overshoots less.',
   align_speed_mps: 'Fastest speed while lining up with the target (m/s).',
+  fallback_tol_m: 'Bin: if the alignment times out, drop anyway when the dropper is this close (m) and the target was seen in the last second. 0 = off.',
+  fallback_tol_px: 'The same fallback when there is no height above the floor (pixels). 0 = off.',
   target_class: 'YOLO class name to look for.',
   marker_class: 'YOLO class name of the marker in the bin.',
   aim_class: 'YOLO class name to aim the torpedo at.',

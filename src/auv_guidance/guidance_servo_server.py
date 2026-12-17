@@ -20,6 +20,7 @@ from terminal_guidance import (
 
 DOWNWARD_CLASSES = ("bin", "target_marker")
 ALTITUDE_TIMEOUT_SEC = 1.0
+FALLBACK_SEEN_SEC = 1.0  # a fallback drop needs the target seen this recently
 BAR_MEASURE_SEC = 5.0  # longest wait for a level view of the bar once aligned
 
 # Final-stage settings. guidance_params.yaml explains each one and holds the vehicle's values.
@@ -60,6 +61,8 @@ TERMINAL_DEFAULTS = {
         "target_height_m": 0.0,
         "align_gain": 0.5,
         "align_speed_mps": 0.15,
+        "fallback_tol_m": 0.30,
+        "fallback_tol_px": 60.0,
     },
     "bar": {
         "clearance_m": 0.0,  # 0 = keep the waypoint's depth
@@ -442,6 +445,8 @@ class GuidanceServoServer(Node):
         last_seen_mono: Optional[float] = None
         last_det: Optional[TargetDetection] = None
         aligned_since_mono: Optional[float] = None
+        # Bin/marker: last alignment error and the wider limit for a drop when time runs out
+        servo_last_err: Optional[Tuple[float, float]] = None
         gate_drive_sec = 0.0
         gate_tick_mono = 0.0
         gate_entry_xy: Optional[Tuple[float, float]] = None
@@ -492,6 +497,24 @@ class GuidanceServoServer(Node):
                 elapsed = now - start_mono
                 if elapsed > timeout_sec:
                     self._publish_setpoint(mode, 0.0, 0.0, self._last_z_des, self._last_yaw_des, 0.0, valid=True)
+                    if (
+                        mode == "VISUAL_SERVO"
+                        and servo_last_err is not None
+                        and last_seen_mono is not None
+                        and now - last_seen_mono <= FALLBACK_SEEN_SEC
+                        and servo_last_err[0] <= servo_last_err[1]
+                    ):
+                        # Not perfectly aligned, but close enough to drop rather than give up
+                        self.get_logger().warning(
+                            f"Visual servo timed out after {elapsed:.1f}s; error {servo_last_err[0]:.2f} is "
+                            f"within the fallback limit {servo_last_err[1]:.2f}, so it counts as aligned."
+                        )
+                        res = ExecuteGuidance.Result()
+                        res.success = True
+                        res.outcome_code = "REACHED_FALLBACK"
+                        res.final_pos_error = float(servo_last_err[0])
+                        goal_handle.succeed()
+                        return res
                     self.get_logger().warning(
                         f"Guidance goal {mode} timed out after {elapsed:.1f}s."
                         + (f" Not ready to fire: {', '.join(terminal.blocked_by)}."
@@ -789,9 +812,11 @@ class GuidanceServoServer(Node):
                             px_err = math.hypot(*metres)
                             err_tol = self._terminal_cfg["drop"]["tol_m"]
                             area_ok = self._steady_for_drop()
+                            servo_last_err = (px_err, self._terminal_cfg["drop"]["fallback_tol_m"])
                         elif active_det.class_name in DOWNWARD_CLASSES:
                             px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
                             area_ok = True
+                            servo_last_err = (px_err, self._terminal_cfg["drop"]["fallback_tol_px"])
                         elif active_det.class_name in ("torpedo_target", "buoy"):
                             px_err = math.hypot(float(active_det.err_u_px), float(active_det.err_v_px))
                             target_area = self._desired_area_for_class(active_det.class_name)

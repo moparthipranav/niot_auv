@@ -210,6 +210,13 @@ class BTPyTreesPlannerNode(Node):
             else:
                 self.get_logger().info(f"Running single-objective test: {objective_id}")
 
+        # The marker lies in the bin, so a marker sighting also marks where the bin is
+        self._bin_pose_classes = {"bin"}
+        for o in objectives:
+            if o.get("type") == "BIN_DROP":
+                self._bin_pose_classes.add(o.get("target_class", "bin"))
+                self._bin_pose_classes.add(o.get("marker_class", "target_marker"))
+
         # Optional: how to confirm the octagon by camera before surfacing
         self._octagon_cfg = mission_cfg.get("octagon_check", {})
         self._octagon_sightings = deque(maxlen=30)
@@ -289,7 +296,8 @@ class BTPyTreesPlannerNode(Node):
             class_name = getattr(detection, "class_name", "")
             if class_name:
                 cache[class_name] = (detection, received_mono)
-                if class_name == "bin" and frame != "front_camera" and getattr(detection, "confidence", 0.0) >= self._min_conf:
+                if (class_name in getattr(self, "_bin_pose_classes", {"bin"}) and frame != "front_camera"
+                        and getattr(detection, "confidence", 0.0) >= self._min_conf):
                     self._record_bin_pose(detection)
                 if class_name == self._octagon_cfg.get("target_class"):
                     self._record_octagon(detection, msg.image_width)
@@ -551,12 +559,16 @@ class BTPyTreesPlannerNode(Node):
             search_cfg = obj.get("search", {}) or {}
             sweep = bool(search_cfg.get("sweep", True))
             look_sec = float(search_cfg.get("look_sec", 5.0))
-            bin_seen = lambda b, c=bin_cls: self._class_visible(b, c)  # noqa: E731
+            only_bin_seen = lambda b, c=bin_cls: self._class_visible(b, c)  # noqa: E731
+            marker_seen = lambda b, c=marker_cls: self._class_visible(b, c)  # noqa: E731
+            # The marker lies in the bin: seeing it counts as finding the bin. Close to the bin
+            # the marker can fill the image while the bin's edges are out of view.
+            bin_seen = lambda b: only_bin_seen(b) or marker_seen(b)  # noqa: E731
             has_last_bin = lambda b: b.get("last_bin_pose") is not None  # noqa: E731
 
             # Bin not in view: go back to where it was last seen (at the waypoint's depth) and look;
             # never seen: sweep for it, or with the sweep off just look from where the AUV is.
-            # Every step ends the moment the bin is seen, so alignment starts straight away.
+            # Every step ends the moment the bin (or its marker) is seen, so alignment starts straight away.
             return_to_seen = py_trees.composites.Sequence(name=f"{obj_id}_ReturnToBinSeen", memory=True)
             return_to_seen.add_children([
                 LambdaCondition(f"{obj_id}_BinSeenBefore", self._bb, has_last_bin),
@@ -592,8 +604,15 @@ class BTPyTreesPlannerNode(Node):
                 self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO_BIN"),
                 target_class_override=bin_cls, name="ServoAlignBin",
             )
+            # Only the marker in view: skip the bin servo, the marker servo does the final alignment
+            align_bin = py_trees.composites.Selector(name=f"{obj_id}_AlignBin", memory=True)
+            align_bin.add_children([
+                LambdaCondition(f"{obj_id}_OnlyMarkerVisible", self._bb,
+                                lambda b: marker_seen(b) and not only_bin_seen(b)),
+                servo_bin,
+            ])
             bin_stage = py_trees.composites.Sequence(name=f"{obj_id}_BinStage", memory=True)
-            bin_stage.add_children([acquire_bin, servo_bin])
+            bin_stage.add_children([acquire_bin, align_bin])
             retry_bin = py_trees.decorators.Retry(name=f"{obj_id}_RetryBin", child=bin_stage, num_failures=max_retries)
 
             # If marker detection is lost, return to last remembered bin pose and re-search
@@ -609,7 +628,6 @@ class BTPyTreesPlannerNode(Node):
                 name=f"{obj_id}_RecoverOrContinue", child=return_to_bin
             )
             recover_and_search_marker = py_trees.composites.Sequence(name=f"{obj_id}_RecoverMarker", memory=True)
-            marker_seen = lambda b, c=marker_cls: self._class_visible(b, c)  # noqa: E731
             if sweep:
                 find_marker = make_search_leaf(
                     self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH_MARKER"),
@@ -621,7 +639,7 @@ class BTPyTreesPlannerNode(Node):
             recover_and_search_marker.add_children([recover_or_skip, find_marker])
             acquire_marker = py_trees.composites.Selector(name=f"{obj_id}_AcquireMarker", memory=True)
             acquire_marker.add_children([
-                LambdaCondition(f"{obj_id}_MarkerVisible", self._bb, lambda b, c=marker_cls: self._class_visible(b, c)),
+                LambdaCondition(f"{obj_id}_MarkerVisible", self._bb, marker_seen),
                 recover_and_search_marker,
             ])
             servo_marker = make_servo_leaf(
