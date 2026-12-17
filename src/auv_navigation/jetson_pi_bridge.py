@@ -20,6 +20,7 @@ from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 REOPEN_PERIOD_S = 1.0  # retry interval after the UART fails
 TELEMETRY_TIMEOUT_S = 2.0  # warn when the Pi has been silent this long
 WARN_THROTTLE_S = 2.0
+GRIPPER_NEUTRAL_PWM = 1500  # closed; the payload server's gripper_neutral_pwm
 
 
 def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
@@ -237,6 +238,11 @@ class JetsonPiBridge(Node):
                 self._pwm_pub.publish(pwm_msg)
 
     def shutdown(self) -> None:
+        # Leave the Pi safe before the link goes quiet: control off and the gripper closed.
+        # Otherwise a run stopped mid-drop leaves the gripper open (1900 us) while the Pi
+        # stays enabled, and the thrusters run on the last command until the setpoint timeout.
+        self._send_packet({"type": "gripper", "pwm": GRIPPER_NEUTRAL_PWM})
+        self._send_packet({"type": "enable", "enabled": False})
         self._stop.set()
         try:
             self._serial.close()

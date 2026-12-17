@@ -201,7 +201,8 @@ class GuidanceServoServer(Node):
             Float32, "/navigation/altitude", self._altitude_cb, 10, callback_group=self._cb_group
         )
         self._setpoint_pub = self.create_publisher(MotionSetpoint, "/guidance/setpoint", 10)
-        self._idle_timer = self.create_timer(1.0, self._idle_publish_cb, callback_group=self._cb_group)
+        # 5 Hz: the Pi treats 1.5 s without a setpoint as a lost link (thrusters and gripper to neutral)
+        self._idle_timer = self.create_timer(0.2, self._idle_publish_cb, callback_group=self._cb_group)
 
         self._action_server = ActionServer(
             self,

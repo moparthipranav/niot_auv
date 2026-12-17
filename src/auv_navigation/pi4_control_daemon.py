@@ -618,7 +618,12 @@ def main() -> None:
                 enabled = state.enabled
                 sp = dict(state.setpoint) if state.setpoint is not None else None
                 sp_mono = state.setpoint_mono
-                gripper_pwm = state.gripper_pwm if (armed and enabled) else NEUTRAL_PWM
+                # Closed unless the Jetson is still commanding: a Jetson that stopped or died
+                # mid-drop must not leave the gripper open
+                link_alive = sp_mono is not None and (now - sp_mono) < SETPOINT_TIMEOUT_S
+                if not (armed and enabled and link_alive):
+                    state.gripper_pwm = NEUTRAL_PWM  # forget it, or the next run would reopen it
+                gripper_pwm = state.gripper_pwm
 
             saturated = False
             fault = False
