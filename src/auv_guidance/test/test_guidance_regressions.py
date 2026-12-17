@@ -277,6 +277,23 @@ def test_bin_alignment_that_times_out_close_enough_still_counts(harness, err_v, 
     assert result.result().result.success == (outcome == "REACHED_FALLBACK")
 
 
+@pytest.mark.parametrize("altitude, depth", [(0.13, 1.0), (1.0, 0.0)])
+def test_untrustworthy_height_aligns_in_pixels(harness, altitude, depth):
+    # (0.13 m, 1 m deep): the camera would be 3 cm above the target, so 0.20 m covers the whole image.
+    # (1 m, at the surface): out of water on the bench the DVL reports whatever is nearby.
+    harness.server._terminal_cfg["drop"]["tol_m"] = 0.20
+    harness.altitude = altitude
+    harness.z = depth
+    wait_for(lambda: harness.server._current_altitude() is not None)
+    wait_for(lambda: abs(harness.server._latest_odom.pose.pose.position.z - depth) < 1e-6)
+    # The bench run that dropped: marker 210 px from the centre
+    harness.detection = make_detection("target_marker", err_u=82.0, err_v=-193.0)
+    assert harness.server._drop_error(harness.detection) is None
+    result = harness.start_servo(timeout_sec=1.5)
+    wait_for(result.done)
+    assert result.result().result.outcome_code == "TIMEOUT"  # 210 px: beyond even the 60 px fallback
+
+
 def test_fallback_in_pixels_without_altitude(harness):
     # 50 px: outside the 18 px tolerance, inside fallback_tol_px 60
     harness.detection = make_detection("target_marker", err_u=50.0)
@@ -287,7 +304,8 @@ def test_fallback_in_pixels_without_altitude(harness):
 
 def test_no_fallback_when_the_target_was_not_seen_recently(harness):
     harness.detection = make_detection("target_marker", err_u=50.0)
-    result = harness.start_servo(timeout_sec=1.5)
+    # Gone after 0.2 s (plus the 0.3 s coast): about 2 s unseen at the timeout, under the 3 s lost limit
+    result = harness.start_servo(timeout_sec=2.5)
     time.sleep(0.2)
     harness.detection = None
     wait_for(result.done)

@@ -52,7 +52,7 @@ guidance_servo_server:
       back_off_speed_mps: 0.2
 
     drop: # marker into bin; used only while the Pi reports height above the floor
-      tol_m: 0.20                   # the dropper must be this close to the target (m)
+      tol_m: 0.10                   # the dropper must be this close to the target (m)
       max_speed_mps: 0.08           # and the vehicle this slow (m/s), above DVL speed noise
       max_tilt_deg: 5.0
       dropper_forward_m: 0.0        # MEASURE: dropper position from the downward camera, + forward
@@ -63,6 +63,8 @@ guidance_servo_server:
       align_speed_mps: 0.15         # fastest alignment speed
       fallback_tol_m: 0.30          # alignment timed out: drop anyway if this close (m) and seen in the last 1 s; 0 = off
       fallback_tol_px: 60.0         # the same without height above the floor (pixels); 0 = off
+      min_height_m: 0.25            # camera less than this above the target: the height is not trusted, align in pixels
+      min_depth_m: 0.15             # shallower than this (e.g. out of water on the bench): align in pixels
 
     shot: # torpedo
       range_m: 1.5                  # the whole board must fit in the image at this range

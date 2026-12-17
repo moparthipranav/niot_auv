@@ -49,6 +49,8 @@ const HINTS = {
   align_speed_mps: 'Fastest speed while lining up with the target (m/s).',
   fallback_tol_m: 'Bin: if the alignment times out, drop anyway when the dropper is this close (m) and the target was seen in the last second. 0 = off.',
   fallback_tol_px: 'The same fallback when there is no height above the floor (pixels). 0 = off.',
+  min_height_m: 'Bin: camera closer than this to the target means the height reading is not trusted; align in pixels instead (m).',
+  min_depth_m: 'Bin: shallower than this (for example out of water on the bench), align in pixels instead (m).',
   target_class: 'YOLO class name to look for.',
   marker_class: 'YOLO class name of the marker in the bin.',
   aim_class: 'YOLO class name to aim the torpedo at.',

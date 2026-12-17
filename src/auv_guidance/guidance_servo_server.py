@@ -63,6 +63,8 @@ TERMINAL_DEFAULTS = {
         "align_speed_mps": 0.15,
         "fallback_tol_m": 0.30,
         "fallback_tol_px": 60.0,
+        "min_height_m": 0.25,
+        "min_depth_m": 0.15,
     },
     "bar": {
         "clearance_m": 0.0,  # 0 = keep the waypoint's depth
@@ -295,14 +297,27 @@ class GuidanceServoServer(Node):
         )
 
     def _drop_error(self, det: TargetDetection) -> Optional[Tuple[float, float]]:
-        """Metres (forward, right) still to move before the drop, or None without altitude."""
+        """Metres (forward, right) still to move before the drop.
+
+        None (align in pixels instead) without a trustworthy height above the target: no altitude,
+        not submerged (out of water the DVL reports whatever is nearby), or a height so small that
+        the metres tolerance would cover the whole image.
+        """
         altitude = self._current_altitude()
         if altitude is None:
             return None
+        cfg = self._terminal_cfg["drop"]
+        depth = float(self._latest_odom.pose.pose.position.z) if self._latest_odom is not None else 0.0
+        height = altitude + cfg["camera_above_dvl_m"] - cfg["target_height_m"]
+        if depth < cfg["min_depth_m"] or height < cfg["min_height_m"]:
+            self.get_logger().warning(
+                f"Aligning in pixels: height above the target {height:.2f} m (min {cfg['min_height_m']:.2f}), "
+                f"depth {depth:.2f} m (min {cfg['min_depth_m']:.2f}).",
+                throttle_duration_sec=5.0,
+            )
+            return None
         focal = self._bottom_focal * self._image_scale
-        return drop_error(
-            float(det.err_u_px) / focal, float(det.err_v_px) / focal, altitude, self._terminal_cfg["drop"]
-        )
+        return drop_error(float(det.err_u_px) / focal, float(det.err_v_px) / focal, altitude, cfg)
 
     def _steady_for_drop(self) -> bool:
         cfg = self._terminal_cfg["drop"]
