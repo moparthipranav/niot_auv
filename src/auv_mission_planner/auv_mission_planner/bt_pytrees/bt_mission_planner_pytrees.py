@@ -37,6 +37,40 @@ class LambdaCondition(py_trees.behaviour.Behaviour):
         return Status.SUCCESS if self._predicate(self._blackboard) else Status.FAILURE
 
 
+class LookForTarget(py_trees.behaviour.Behaviour):
+    """Hold still (guidance idles at the last depth and heading) and watch for the target.
+
+    SUCCESS as soon as it is seen, FAILURE after look_sec without it.
+    """
+
+    def __init__(self, name: str, bb: dict, seen: Callable[[dict], bool], look_sec: float, pre_tick_fn=None):
+        super().__init__(name=name)
+        self._bb = bb
+        self._seen = seen
+        self._look_sec = max(0.0, float(look_sec))
+        self._pre_tick_fn = pre_tick_fn
+        self._since = 0.0
+
+    def initialise(self) -> None:
+        self._since = time.monotonic()
+        if self._pre_tick_fn is not None:
+            self._pre_tick_fn(self._bb)
+
+    def update(self) -> Status:
+        if self._seen(self._bb):
+            return Status.SUCCESS
+        if time.monotonic() - self._since >= self._look_sec:
+            return Status.FAILURE
+        return Status.RUNNING
+
+
+def until_seen(name: str, bb: dict, seen: Callable[[dict], bool], child) -> py_trees.behaviour.Behaviour:
+    """Run child, but succeed (and cancel the child's guidance goal) the moment the target is seen."""
+    node = py_trees.composites.Selector(name=name, memory=False)
+    node.add_children([LambdaCondition(f"{name}_Seen", bb, seen), child])
+    return node
+
+
 class WaitStartupLeaf(py_trees.behaviour.Behaviour):
     """Hold root in RUNNING while waiting for initial odometry/health before mission starts."""
 
@@ -514,13 +548,45 @@ class BTPyTreesPlannerNode(Node):
             bin_cls = obj.get("target_class", "bin")
             marker_cls = obj.get("marker_class", "target_marker")
 
-            acquire_bin = py_trees.composites.Selector(name=f"{obj_id}_AcquireBin", memory=True)
-            acquire_bin.add_children([
-                LambdaCondition(f"{obj_id}_BinVisible", self._bb, lambda b, c=bin_cls: self._class_visible(b, c)),
-                make_search_leaf(
+            search_cfg = obj.get("search", {}) or {}
+            sweep = bool(search_cfg.get("sweep", True))
+            look_sec = float(search_cfg.get("look_sec", 5.0))
+            bin_seen = lambda b, c=bin_cls: self._class_visible(b, c)  # noqa: E731
+            has_last_bin = lambda b: b.get("last_bin_pose") is not None  # noqa: E731
+
+            # Bin not in view: go back to where it was last seen (at the waypoint's depth) and look;
+            # never seen: sweep for it, or with the sweep off just look from where the AUV is.
+            # Every step ends the moment the bin is seen, so alignment starts straight away.
+            return_to_seen = py_trees.composites.Sequence(name=f"{obj_id}_ReturnToBinSeen", memory=True)
+            return_to_seen.add_children([
+                LambdaCondition(f"{obj_id}_BinSeenBefore", self._bb, has_last_bin),
+                until_seen(f"{obj_id}_GoBackUntilSeen", self._bb, bin_seen, make_transit_leaf(
+                    self, self._bb, self._set_stage(obj, f"{obj_id}:RETURN_BIN_SEEN"),
+                    pose_bb_key="last_bin_pose", name="GoToBinLastSeen", depth_from_waypoint=True,
+                )),
+                LookForTarget(f"{obj_id}_LookAtBinSeen", self._bb, bin_seen, look_sec,
+                              self._set_stage(obj, f"{obj_id}:LOOK_BIN")),
+            ])
+            if sweep:
+                find_bin = until_seen(f"{obj_id}_SweepUntilSeen", self._bb, bin_seen, make_search_leaf(
                     self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH_BIN"),
                     target_class_override=bin_cls, name="SearchForBin",
-                ),
+                ))
+            else:
+                find_bin = py_trees.composites.Sequence(name=f"{obj_id}_LookHere", memory=True)
+                find_bin.add_children([
+                    py_trees.decorators.Inverter(
+                        name=f"{obj_id}_BinNeverSeen",
+                        child=LambdaCondition(f"{obj_id}_BinSeenBeforeCheck", self._bb, has_last_bin),
+                    ),
+                    LookForTarget(f"{obj_id}_LookForBin", self._bb, bin_seen, look_sec,
+                                  self._set_stage(obj, f"{obj_id}:LOOK_BIN")),
+                ])
+            acquire_bin = py_trees.composites.Selector(name=f"{obj_id}_AcquireBin", memory=True)
+            acquire_bin.add_children([
+                LambdaCondition(f"{obj_id}_BinVisible", self._bb, bin_seen),
+                return_to_seen,
+                find_bin,
             ])
             servo_bin = make_servo_leaf(
                 self, self._bb, self._set_stage(obj, f"{obj_id}:SERVO_BIN"),
@@ -543,13 +609,16 @@ class BTPyTreesPlannerNode(Node):
                 name=f"{obj_id}_RecoverOrContinue", child=return_to_bin
             )
             recover_and_search_marker = py_trees.composites.Sequence(name=f"{obj_id}_RecoverMarker", memory=True)
-            recover_and_search_marker.add_children([
-                recover_or_skip,
-                make_search_leaf(
+            marker_seen = lambda b, c=marker_cls: self._class_visible(b, c)  # noqa: E731
+            if sweep:
+                find_marker = make_search_leaf(
                     self, self._bb, self._set_stage(obj, f"{obj_id}:SEARCH_MARKER"),
                     target_class_override=marker_cls, pose_bb_key="last_bin_pose", name="SearchForMarker",
-                ),
-            ])
+                )
+            else:
+                find_marker = LookForTarget(f"{obj_id}_LookForMarker", self._bb, marker_seen, look_sec,
+                                            self._set_stage(obj, f"{obj_id}:LOOK_MARKER"))
+            recover_and_search_marker.add_children([recover_or_skip, find_marker])
             acquire_marker = py_trees.composites.Selector(name=f"{obj_id}_AcquireMarker", memory=True)
             acquire_marker.add_children([
                 LambdaCondition(f"{obj_id}_MarkerVisible", self._bb, lambda b, c=marker_cls: self._class_visible(b, c)),

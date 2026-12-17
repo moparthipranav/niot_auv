@@ -30,10 +30,14 @@ def make_transit_leaf(
     pre_tick_fn=None,
     pose_bb_key: str = "",
     name: str = "TransitToPose",
+    depth_from_waypoint: bool = False,
 ) -> RosActionLeaf:
     def build_goal(b: dict) -> ExecuteGuidance.Goal:
         obj = b["current_objective"]
         wp = (b.get(pose_bb_key) if pose_bb_key else None) or obj["waypoint"]
+        if depth_from_waypoint:
+            # A remembered position: go there at the objective's depth, not the depth it had then
+            wp = dict(wp, z=obj["waypoint"]["z"])
         goal = ExecuteGuidance.Goal()
         goal.mode = "TRANSIT_POSE"
         goal.target_pose = _make_pose_stamped(node, wp)

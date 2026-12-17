@@ -99,6 +99,8 @@ bt_mission_planner:
        timeout_sec: 240.0
        max_retries: 5
        search:
+        sweep: true      # false: never fly the search pattern, only go back to where the bin was seen and look
+        look_sec: 5.0    # hold still and watch this long: back where the bin was seen, or instead of the sweep
         pattern: "LAWNMOWER"
         radius_m: 2.5
         timeout_sec: 120.0

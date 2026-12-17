@@ -35,6 +35,8 @@ class World:
         self.accept_delay = 0.0
         self.goal_sec = 0.0
         self.finish_modes = set()  # modes that reach their goal immediately
+        self.fail_modes = set()  # running goals of these modes fail at once
+        self.seen = set()  # classes the bottom camera sees now
         self.fail_surface = False
         self.goals = []
         self.canceled = []
@@ -44,6 +46,7 @@ class World:
         self.node = rclpy.create_node("planner_test_world")
         self.odom_pub = self.node.create_publisher(Odometry, "/odometry/filtered", 10)
         self.status_pub = self.node.create_publisher(ControlStatus, "/control/status", 10)
+        self.vision_pub = self.node.create_publisher(TargetDetectionArray, "/vision/targets", 10)
         self.dvl_pub = self.node.create_publisher(Bool, "/navigation/dvl_locked", 10)
         self.node.create_subscription(
             Bool, "/control/enable", lambda msg: self.enables.append(msg.data), 10
@@ -77,6 +80,11 @@ class World:
         if self.dvl_locked is not None:
             self.dvl_pub.publish(Bool(data=self.dvl_locked))
         self.status_pub.publish(ControlStatus(enabled=True, status_msg="Running"))
+        if self.seen:
+            frame = TargetDetectionArray(
+                detections=[TargetDetection(class_name=c, confidence=0.9) for c in sorted(self.seen)])
+            frame.header.frame_id = "bottom_camera"
+            self.vision_pub.publish(frame)
 
     def _execute(self, handle):
         self.goals.append(handle.request)
@@ -90,6 +98,9 @@ class World:
             handle.succeed()
             return ExecuteGuidance.Result(success=True, outcome_code="REACHED")
         while rclpy.ok() and not handle.is_cancel_requested:
+            if mode in self.fail_modes:
+                handle.abort()
+                return ExecuteGuidance.Result(outcome_code="TARGET_LOST")
             time.sleep(0.01)
         if rclpy.ok():
             self.canceled.append(mode)
@@ -473,3 +484,82 @@ def test_every_objective_type_reports_its_result(start, obj_type):
             "waypoint": {"x": 2.0, "y": 0.0, "z": 1.0, "yaw_deg": 0.0}}
     world, planner = start(objectives=[task])
     wait_for(lambda: planner._bb["objective_results"]["task"] == "TIMED_OUT")
+
+
+def bin_task(**search):
+    return {"id": "bin", "type": "BIN_DROP", "target_class": "bin", "marker_class": "target_marker",
+            "timeout_sec": 60.0, "max_retries": 5, "pos_tolerance_m": 0.3,
+            "waypoint": {"x": 1.0, "y": 0.0, "z": 0.6, "yaw_deg": 0.0}, "search": search}
+
+
+def stages_seen(planner, stages, wanted):
+    stage = planner._bb["active_stage"]
+    if stages[-1:] != [stage]:
+        stages.append(stage)
+    return stage == wanted
+
+
+def test_with_the_sweep_off_it_looks_instead_of_sweeping(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=False, look_sec=30.0)],
+                           finish_modes={"TRANSIT_POSE"})
+    wait_for(lambda: planner._bb["active_stage"] == "bin:LOOK_BIN")
+    time.sleep(0.5)
+    assert world.modes() == ["TRANSIT_POSE"]
+    world.seen = {"bin"}
+    wait_for(lambda: world.modes()[-1:] == ["VISUAL_SERVO"])
+    assert "SEARCH_SWEEP" not in world.modes()
+
+
+def test_with_the_sweep_off_an_unseen_bin_fails_after_looking(start):
+    world, planner = start(objective_id="bin", objectives=[dict(bin_task(sweep=False, look_sec=0.2), max_retries=2)],
+                           finish_modes={"TRANSIT_POSE"})
+    wait_for(lambda: planner._bb["objective_results"].get("bin") not in (None, "PENDING", "RUNNING"),
+             timeout_sec=15.0)
+    assert "SEARCH_SWEEP" not in world.modes() and "VISUAL_SERVO" not in world.modes()
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_a_lost_bin_is_looked_for_where_it_was_last_seen(start, sweep):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=sweep, look_sec=30.0)],
+                           finish_modes={"TRANSIT_POSE"})
+    world.seen = {"bin"}
+    world.x = 1.0
+    wait_for(lambda: world.modes()[-1:] == ["VISUAL_SERVO"])
+    time.sleep(0.3)  # the bin's position is remembered while it is seen
+    world.finish_modes = set()  # the return trip keeps running until the test ends it
+    world.seen = set()
+    world.x = 1.8  # it drifted off the bin and lost it
+    time.sleep(0.8)  # guidance gives up only after the target has been gone a while
+    world.fail_modes = {"VISUAL_SERVO"}
+    wait_for(lambda: planner._bb["active_stage"] == "bin:RETURN_BIN_SEEN")
+    world.fail_modes = set()
+    goal = world.goals[-1]
+    assert goal.mode == "TRANSIT_POSE"
+    assert goal.target_pose.pose.position.x == pytest.approx(1.0, abs=0.01)
+    assert goal.target_pose.pose.position.z == pytest.approx(0.6)  # the waypoint's depth
+    # Seen again on the way back: the trip stops and alignment starts at once
+    world.seen = {"bin"}
+    wait_for(lambda: world.modes()[-1:] == ["VISUAL_SERVO"])
+    wait_for(lambda: "TRANSIT_POSE" in world.canceled)
+    assert "SEARCH_SWEEP" not in world.modes()
+
+
+def test_with_the_sweep_on_it_sweeps_only_after_looking_where_the_bin_was(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=True, look_sec=0.3)],
+                           finish_modes={"TRANSIT_POSE"})
+    world.seen = {"bin"}
+    wait_for(lambda: world.modes()[-1:] == ["VISUAL_SERVO"])
+    time.sleep(0.3)
+    world.seen = set()
+    time.sleep(0.8)
+    world.fail_modes = {"VISUAL_SERVO"}
+    stages = []
+    wait_for(lambda: stages_seen(planner, stages, "bin:SEARCH_BIN"))
+    world.fail_modes = set()
+    assert stages.index("bin:RETURN_BIN_SEEN") < stages.index("bin:LOOK_BIN") < stages.index("bin:SEARCH_BIN")
+    assert world.modes()[-2:] == ["TRANSIT_POSE", "SEARCH_SWEEP"]
+
+
+def test_old_configs_still_sweep_for_a_bin_never_seen(start):
+    world, planner = start(objective_id="bin", objectives=[bin_task()], finish_modes={"TRANSIT_POSE"})
+    wait_for(lambda: world.modes()[-1:] == ["SEARCH_SWEEP"])

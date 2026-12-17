@@ -40,6 +40,8 @@ const HINTS = {
   yaw_tolerance_deg: 'Heading counts as reached within this many degrees.',
   max_retries: 'Times the search and alignment are retried.',
   radius_m: 'Size of the search pattern (m).',
+  sweep: 'Bin: fly the search pattern when the bin is not in view. Off: never sweep. Either way, a bin that was seen and then lost is first looked for where it was last seen.',
+  look_sec: 'Bin: hold still and watch this long after going back to where the bin was last seen, or (sweep off) instead of the sweep (s).',
   pixel_err_tol_px: 'Aligned when the target centre is within this many pixels.',
   hold_duration_sec: 'Must stay aligned this long.',
   target_class: 'YOLO class name to look for.',
@@ -171,8 +173,19 @@ function changed({ rerender = false } = {}) {
   validateTimer = setTimeout(validate, 350);
 }
 
+/* Profiles saved before a search setting existed get it from the default objective of the same type */
+function addNewSearchSettings(cfg) {
+  const templates = planner(S.defaults).objectives || [];
+  for (const obj of planner(cfg).objectives || []) {
+    const t = templates.find((o) => o.type === obj.type);
+    if (!t || !t.search || !obj.search) continue;
+    for (const [k, v] of Object.entries(t.search)) if (!(k in obj.search)) obj.search[k] = clone(v);
+  }
+}
+
 function setConfig(cfg, profileName, dirty = false) {
   S.cfg = clone(cfg);
+  addNewSearchSettings(S.cfg);
   S.cfg.launch = Object.assign({}, S.defaults.launch, S.cfg.launch || {});
   S.profileName = profileName;
   S.dirty = dirty;
@@ -706,7 +719,7 @@ function drawMap(canvas, { cfg, track = [], pose = null, cursor = null, placing 
   objs.forEach((o, i) => {
     const color = COLORS[i % COLORS.length];
     const px = X(o.waypoint.x), py = Y(o.waypoint.y);
-    if (o.search && o.search.radius_m) {
+    if (o.search && o.search.radius_m && o.search.sweep !== false) {
       ctx.beginPath(); ctx.arc(px, py, o.search.radius_m * scale, 0, 2 * Math.PI);
       ctx.strokeStyle = color + '40'; ctx.lineWidth = 1; ctx.stroke();
     }
