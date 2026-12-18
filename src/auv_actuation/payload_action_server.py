@@ -5,7 +5,7 @@ from typing import Optional
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Bool, Int32, Int32MultiArray
 
@@ -20,7 +20,7 @@ class PayloadActionServer(Node):
         self.declare_parameter("stabilize_duration_sec", 0.8)
         self.declare_parameter("actuate_pulse_sec", 0.6)
         self.declare_parameter("verify_duration_sec", 0.5)
-        self.declare_parameter("gripper_neutral_pwm", 1500)
+        self.declare_parameter("gripper_neutral_pwm", 1300)  # dropper closed; also in the bridge and the Pi
         self.declare_parameter("gripper_drop_pwm", 1900)
         self.declare_parameter("gripper_fire_pwm", 1100)
         self.declare_parameter("require_control_enabled", True)
@@ -223,8 +223,9 @@ def main(args=None) -> None:
     executor.add_node(node)
     try:
         executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass  # Stop / Ctrl+C: a normal exit
     finally:
         executor.shutdown()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()

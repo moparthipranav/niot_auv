@@ -10,6 +10,7 @@ import threading
 import time
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
@@ -21,7 +22,7 @@ from serial_json import MAX_PACKET_BYTES, decode_packet, encode_packet
 REOPEN_PERIOD_S = 1.0  # retry interval after the UART fails
 TELEMETRY_TIMEOUT_S = 2.0  # warn when the Pi has been silent this long
 WARN_THROTTLE_S = 2.0
-GRIPPER_NEUTRAL_PWM = 1500  # closed; the payload server's gripper_neutral_pwm
+GRIPPER_CLOSED_PWM = 1300  # dropper closed; the payload server's gripper_neutral_pwm and the Pi's
 
 
 def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
@@ -246,7 +247,7 @@ class JetsonPiBridge(Node):
         main = threading.current_thread() is threading.main_thread()
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if main else None
         try:
-            self._send_packet({"type": "gripper", "pwm": GRIPPER_NEUTRAL_PWM})
+            self._send_packet({"type": "gripper", "pwm": GRIPPER_CLOSED_PWM})
             self._send_packet({"type": "enable", "enabled": False})
             self._stop.set()
             try:
@@ -264,11 +265,12 @@ def main(args=None) -> None:
     node = JetsonPiBridge()
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass  # Stop / Ctrl+C: a normal exit
     finally:
-        node.shutdown()
+        node.shutdown()  # tells the Pi to close the gripper and disable
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

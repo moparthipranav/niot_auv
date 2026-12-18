@@ -93,4 +93,4 @@ def test_dropper_stays_open_for_open_sec_then_closes():
     assert result.success and drops_done == 1
     opened = [t for t, pwm in pis[0].commands if pwm == 1900]
     assert opened[-1] - opened[0] == pytest.approx(1.5, abs=0.15)
-    assert pis[0].commands[-1][1] == 1500  # closed at the end
+    assert pis[0].commands[-1][1] == 1300  # closed at the end

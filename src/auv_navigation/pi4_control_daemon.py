@@ -34,7 +34,8 @@ DVL_LOST_S = 0.75  # no valid bottom lock for this long: x/y are frozen, so stop
 
 PINS = [27, 22, 12, 18, 4, 17]
 GRIPPER_PIN = 6
-NEUTRAL_PWM = 1500
+NEUTRAL_PWM = 1500  # thrusters stopped
+GRIPPER_CLOSED_PWM = 1300  # dropper closed (the payload server's gripper_neutral_pwm)
 PWM_MIN = 1350
 PWM_MAX = 1750
 
@@ -155,7 +156,7 @@ class SharedState:
         self.enabled: bool = False
         self.setpoint: Optional[dict] = None
         self.setpoint_mono: Optional[float] = None
-        self.gripper_pwm: int = NEUTRAL_PWM
+        self.gripper_pwm: int = GRIPPER_CLOSED_PWM
         self.origin_reset_pending: bool = False  # set by a reset_origin packet, used by the control loop
 
     def update_sensor(self, key: str, values: list) -> None:
@@ -190,7 +191,7 @@ class SharedState:
                 self.setpoint = pkt
                 self.setpoint_mono = time.monotonic()
             elif msg_type == 'gripper':
-                self.gripper_pwm = int(clamp(float(pkt.get('pwm', NEUTRAL_PWM)), 1000.0, 2000.0))
+                self.gripper_pwm = int(clamp(float(pkt.get('pwm', GRIPPER_CLOSED_PWM)), 1000.0, 2000.0))
             elif msg_type == 'reset_origin':
                 self.origin_reset_pending = True
             elif 'enabled' in pkt:
@@ -415,7 +416,7 @@ def main() -> None:
         if not pi.connected:
             raise RuntimeError('pigpio daemon not running; start with sudo pigpiod')
 
-    def write_pwms(pwms: List[int], gripper_pwm: int = NEUTRAL_PWM) -> None:
+    def write_pwms(pwms: List[int], gripper_pwm: int = GRIPPER_CLOSED_PWM) -> None:
         if pi is None:
             return
         for gpio, pwm in zip(PINS, pwms):
@@ -622,7 +623,7 @@ def main() -> None:
                 # mid-drop must not leave the gripper open
                 link_alive = sp_mono is not None and (now - sp_mono) < SETPOINT_TIMEOUT_S
                 if not (armed and enabled and link_alive):
-                    state.gripper_pwm = NEUTRAL_PWM  # forget it, or the next run would reopen it
+                    state.gripper_pwm = GRIPPER_CLOSED_PWM  # forget it, or the next run would reopen it
                 gripper_pwm = state.gripper_pwm
 
             saturated = False
