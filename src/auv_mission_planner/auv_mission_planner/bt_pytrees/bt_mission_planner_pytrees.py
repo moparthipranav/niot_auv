@@ -6,6 +6,7 @@ from statistics import median
 from typing import Callable, List
 import yaml
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, String
@@ -932,10 +933,11 @@ def main(args=None) -> None:
     node = BTPyTreesPlannerNode()
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass  # Stop / Ctrl+C: a normal exit
     finally:
         if rclpy.ok():
             node.disarm()
         node._tree.root.stop(Status.INVALID)
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()

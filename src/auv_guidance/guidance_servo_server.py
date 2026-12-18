@@ -9,7 +9,7 @@ from std_msgs.msg import Bool, Float32
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 
 from auv_interfaces.action import ExecuteGuidance
@@ -1002,8 +1002,9 @@ def main(args=None) -> None:
     executor.add_node(node)
     try:
         executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass  # Stop / Ctrl+C: a normal exit
     finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
