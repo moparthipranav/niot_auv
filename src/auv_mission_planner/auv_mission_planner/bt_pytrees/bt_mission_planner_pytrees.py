@@ -658,7 +658,10 @@ class BTPyTreesPlannerNode(Node):
             if self._skip_transit:
                 obj_seq.add_children([retry_bin, retry_act])
             else:
-                obj_seq.add_children([transit, retry_bin, retry_act])
+                # The bin (or its marker) seen on the way: stop there and align instead of
+                # driving on to the waypoint and coming back
+                obj_seq.add_children([until_seen(f"{obj_id}_TransitUntilBinSeen", self._bb, bin_seen, transit),
+                                      retry_bin, retry_act])
 
             if payload_required:
                 # Open the dropper and keep it open for open_sec while holding position over the bin;

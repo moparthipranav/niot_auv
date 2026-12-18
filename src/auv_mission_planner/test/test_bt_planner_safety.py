@@ -663,6 +663,20 @@ def test_after_the_drop_it_holds_position_then_surfaces(start):
     assert world.modes().index("SURFACE_OCTAGON") > world.modes().index("HOLD_POSITION")
 
 
+@pytest.mark.parametrize("seen, target", [({"bin"}, "bin"), ({"target_marker"}, "target_marker")])
+def test_the_bin_seen_during_the_transit_stops_it_and_starts_alignment(start, seen, target):
+    world, planner = start(objective_id="bin", objectives=[bin_task(sweep=False, look_sec=30.0)])
+    wait_for(lambda: world.modes() == ["TRANSIT_POSE"])  # still on the way to the waypoint
+    time.sleep(0.3)
+    assert planner._bb["active_stage"] == "bin:TRANSIT"
+    world.x = 0.4
+    world.seen = seen  # passing over the bin
+    wait_for(lambda: "TRANSIT_POSE" in world.canceled)
+    wait_for(lambda: servo_targets(world) == [target])
+    assert world.modes() == ["TRANSIT_POSE", "VISUAL_SERVO"]
+    assert planner._bb["last_bin_pose"]["x"] == pytest.approx(0.4, abs=0.01)
+
+
 @pytest.mark.parametrize("success, code, status", [
     (True, "REACHED", Status.SUCCESS),
     (True, "REACHED_FALLBACK", Status.SUCCESS),
